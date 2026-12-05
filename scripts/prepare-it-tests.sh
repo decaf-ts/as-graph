@@ -77,6 +77,15 @@ require_docker() {
 }
 
 verify_deps() {
+  # `npm ls` fails when the installed tree no longer matches package.json /
+  # package-lock (the normal state right after a dependency bump). Without this
+  # gate the script would reuse the stale tree and the build/tests fail later
+  # with confusing module errors instead of reinstalling.
+  if ! npm ls --depth=0 --include=dev >/dev/null 2>&1; then
+    echo "!! installed node_modules does not match package.json/package-lock" >&2
+    return 1
+  fi
+
   node -e "
 const semver = require('semver');
 const pkg = require('./package.json');

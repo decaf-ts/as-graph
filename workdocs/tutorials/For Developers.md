@@ -92,10 +92,10 @@ All automated test scripts live in `package.json`:
 - `test` – default entry point; forwards directly to `test:all`.
 - `test:unit` – runs Jest against files in `tests/unit`.
 - `test:integration` – runs Jest against files in `tests/integration`.
-- `test:all` – executes the entire Jest test suite under `tests`.
+- `test:all` – executes the entire Jest test suite under `tests` with an 8 GB V8 heap (`--max-old-space-size=8192`): the in-band run of ~290 suites exceeds Node's default ~4 GB heap. `coverage`, `test:dist`, and the `prepare-*` scripts inherit it.
 - `test:dist` – runs the full suite twice, once against the compiled `lib` output and once against the `dist` bundle (via the `TEST_TARGET` environment variable).
 - `test:circular` – checks the source for circular dependencies using `dpdm`.
-- `prepare-it-tests` – no-op hook called by the shared CI workflows (`npm run prepare-it-tests --if-present`) before any test/coverage run; repositories whose integration tests need backing infrastructure implement it to boot that infra. This repo implements it: it boots the Dockerized integration service matrix (`docker/tests-compose.yml`) and the Dagster gateway fixture — see [Integration service matrix](../5-HowToUse.md#integration-service-matrix).
+- `prepare-it-tests` – no-op hook called by the shared CI workflows (`npm run prepare-it-tests --if-present`) before any test/coverage run; repositories whose integration tests need backing infrastructure implement it to boot that infra. This repo implements it: it reinstalls when `node_modules` no longer matches the lockfile (after a dependency bump), builds the package, then boots the Dockerized integration service matrix (`docker/tests-compose.yml`) and the Dagster gateway fixture — see [Integration service matrix](../5-HowToUse.md#integration-service-matrix).
 - `coverage` – wipes previous coverage JSON files and runs the full test suite with the coverage-specific Jest config to emit reports and badges.
 
 ## Linting
