@@ -1,3 +1,4 @@
+import type { GraphCanvasAnnotation } from "./GraphCanvasAnnotation";
 import type { GraphJsonValue } from "./GraphJsonValue";
 
 /**
@@ -35,10 +36,18 @@ export type GraphEdgeUiState = {
 };
 
 /**
- * Document-level UI state: viewport, per-node and per-edge UI, and free-form keys.
+ * Document-level UI state: viewport, per-node and per-edge UI, canvas
+ * annotations, and free-form keys.
  */
 export type GraphWorkflowUiState = {
   viewport?: GraphWorkflowViewport;
+  /**
+   * Persisted canvas annotations (P4-13 / UI12), e.g. sticky notes. Editor-only
+   * like every other `ui` key: the engine ignores them and they are excluded
+   * from semantic/pin surfaces. Authored from the canvas *and* through the
+   * builder/JSON paths (declarative coverage rule).
+   */
+  annotations?: GraphCanvasAnnotation[];
 } & {
   [key: string]: GraphJsonValue | undefined;
 };

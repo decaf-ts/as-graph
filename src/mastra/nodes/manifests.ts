@@ -10,6 +10,7 @@ import type { GraphNodeManifest } from "../../shared/graph";
 import { compile, compileWithIcon } from "../../node/manifest-compile";
 import { AgentNode } from "./agent/node";
 import { SubAgentNode } from "./agent/sub-agent/node";
+import { AgentA2ANode } from "./a2a/node";
 import { AgentToolNode } from "./tools/tool/node";
 import { AgentToolSelectorNode } from "./tools/tool-selector/node";
 import { AgentHookNode } from "./hooks/hook/node";
@@ -18,10 +19,12 @@ import { AgentDelegationHookNode } from "./hooks/delegation/node";
 import { AgentSkillNode } from "./skills/skill/node";
 import { AgentSkillSelectorNode } from "./skills/skill-selector/node";
 import { AgentSandboxNode } from "./sandbox/node";
+import { AgentWorkspaceNode } from "./workspace/node";
 import { AgentScorerNode } from "./scorers/scorer/node";
 import { AgentScorerSelectorNode } from "./scorers/scorer-selector/node";
 import { AgentMemoryNode } from "./memory/memory/node";
 import { AgentMemorySelectorNode } from "./memory/memory-selector/node";
+import { AgentKnowledgeNode } from "./knowledge/node";
 import { AgentEmbeddingNode } from "./rag/embedding/node";
 import { AgentVectorStoreNode } from "./rag/vector-store/node";
 import { AgentRetrieverNode } from "./rag/retriever/node";
@@ -47,11 +50,13 @@ import { DiscordChannelResponseNode } from "./responses/discord/node";
 import { TelegramChannelResponseNode } from "./responses/telegram/node";
 import { TeamsChannelResponseNode } from "./responses/teams/node";
 import { AgentVoiceNode } from "./voice/node";
+import { BrowserNode } from "./browser/node";
 
 /** All Mastra node manifests, in catalogue display order. */
-export const MASTRA_NODE_MANIFESTS: GraphNodeManifest[] = [
+const mastraNodeManifests: GraphNodeManifest[] = [
   compile(AgentNode),
   compile(SubAgentNode),
+  compile(AgentA2ANode),
   compile(AgentToolNode),
   compile(AgentToolSelectorNode),
   compile(AgentHookNode),
@@ -60,10 +65,12 @@ export const MASTRA_NODE_MANIFESTS: GraphNodeManifest[] = [
   compile(AgentSkillNode),
   compile(AgentSkillSelectorNode),
   compile(AgentSandboxNode),
+  compile(AgentWorkspaceNode),
   compile(AgentScorerNode),
   compile(AgentScorerSelectorNode),
   compile(AgentMemoryNode),
   compile(AgentMemorySelectorNode),
+  compile(AgentKnowledgeNode),
   compile(AgentEmbeddingNode),
   compile(AgentVectorStoreNode),
   compile(AgentRetrieverNode),
@@ -89,7 +96,40 @@ export const MASTRA_NODE_MANIFESTS: GraphNodeManifest[] = [
   compileWithIcon(TelegramChannelResponseNode, "ti-brand-telegram"),
   compileWithIcon(TeamsChannelResponseNode, "ti-brand-teams"),
   compileWithIcon(AgentVoiceNode, "ti-volume-2"),
+  compile(BrowserNode),
 ];
+
+// 06-findings F7/§2.5: normalize a bare lowercase `value` port label to the
+// node's own locale key so Mastra-owned kinds match the engine-neutral
+// catalogue convention. Ports already carrying a locale key are untouched.
+function withLocalizedValuePorts(
+  manifest: GraphNodeManifest
+): GraphNodeManifest {
+  const nameKey = manifest.display?.name;
+  const base =
+    typeof nameKey === "string" && nameKey.endsWith(".name")
+      ? nameKey.slice(0, -".name".length)
+      : undefined;
+  if (!base) return manifest;
+  const localize = (
+    ports: GraphNodeManifest["inputs"],
+    direction: "input" | "output"
+  ) =>
+    ports.map((port) =>
+      port.id === "value" && port.label === "value"
+        ? { ...port, label: `${base}.ports.${direction}.value.label` }
+        : port
+    );
+  return {
+    ...manifest,
+    inputs: localize(manifest.inputs, "input"),
+    outputs: localize(manifest.outputs, "output"),
+  };
+}
+
+/** Published Mastra node manifests: the compiled catalogue normalized for the UI. */
+export const MASTRA_NODE_MANIFESTS: GraphNodeManifest[] =
+  mastraNodeManifests.map(withLocalizedValuePorts);
 
 /** Mastra node manifests indexed by kind. */
 export const MASTRA_NODE_MANIFESTS_BY_KIND: Record<string, GraphNodeManifest> =

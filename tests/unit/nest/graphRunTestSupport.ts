@@ -53,10 +53,12 @@ interface TestHttpRequest {
 
 /**
  * Request-scoped `DecafRequestContext` replacement: accumulates
- * `{ user }` onto the context from the {@link TEST_USER_HEADER} request
- * header, mirroring how the DECAF-36 Req-B5 auth handler accumulates auth
- * data. Requests without the header stay anonymous (`undefined` owner),
- * which §4.15 tolerates for standalone module runs.
+ * `{ user, verified: true }` onto the context from the
+ * {@link TEST_USER_HEADER} request header, mirroring a request whose
+ * credential passed the DECAF-36 Req-B5 verifying auth path (SAA-2971 F-1:
+ * the graph HTTP gate now only resolves an owner from a *verified* principal).
+ * Requests without the header stay anonymous (`undefined` owner) and
+ * unverified, which §4.15 tolerates for standalone module runs.
  *
  * It also runs `contextualizeRequestContext` — the same step the production
  * `for-nest` `AuthMiddleware` / `DecafRequestHandlerInterceptor` performs —
@@ -73,7 +75,7 @@ class TestRequestContext extends DecafRequestContext {
     const headers = (req as TestHttpRequest | undefined)?.headers ?? {};
     const user = headers[TEST_USER_HEADER];
     if (typeof user === "string" && user.length > 0) {
-      this.accumulate({ user, timestamp: new Date() });
+      this.accumulate({ user, verified: true, timestamp: new Date() });
     }
   }
 }

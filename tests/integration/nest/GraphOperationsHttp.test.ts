@@ -1,7 +1,8 @@
 /**
  * @module as-graph/tests/integration/nest/GraphOperationsHttp
  * @summary Operational HTTP surface: liveness/readiness, Prometheus metrics,
- * `Idempotency-Key`, and 429 + `Retry-After` on admission rejections.
+ * `Idempotency-Key`, and the 409 conflict statuses from the typed graph-error
+ * migration (admission concurrency and idempotency conflicts).
  */
 import { jest, describe, it, expect, beforeAll, afterAll } from "@jest/globals";
 import request from "supertest";
@@ -100,7 +101,7 @@ describe("operational HTTP surface", () => {
     });
   });
 
-  it("returns the same run for a repeated Idempotency-Key, 422 for a different request", async () => {
+  it("returns the same run for a repeated Idempotency-Key, 409 for a different request", async () => {
     const body = { workflow: greet, inputs: { name: "ada" } };
     const first = await api().post("/graph/runs").set("Idempotency-Key", "k-1").send(body);
     expect(first.status).toBe(202);
@@ -111,16 +112,18 @@ describe("operational HTTP surface", () => {
       .post("/graph/runs")
       .set("Idempotency-Key", "k-1")
       .send({ ...body, inputs: { name: "grace" } });
-    expect(conflict.status).toBe(422);
+    expect(conflict.status).toBe(409);
     expect(conflict.body.code).toBe("GRAPH_RUN_IDEMPOTENCY_CONFLICT");
   });
 
-  it("rejects over the concurrency limit with 429 and Retry-After", async () => {
+  it("rejects over the concurrency limit with 409 (conflict family)", async () => {
     const running = await api().post("/graph/runs").send({ workflow: slow, inputs: { value: 1 } });
     expect(running.status).toBe(202);
     const rejected = await api().post("/graph/runs").send({ workflow: greet, inputs: { name: 1 } });
-    expect(rejected.status).toBe(429);
-    expect(rejected.headers["retry-after"]).toBe("5");
+    expect(rejected.status).toBe(409);
+    // GRAPH_RUN_CONCURRENCY_LIMIT moved from 429 to the 409 conflict family, so
+    // the 429/503-only Retry-After hint is no longer attached.
+    expect(rejected.headers["retry-after"]).toBeUndefined();
     expect(rejected.body.code).toBe("GRAPH_RUN_CONCURRENCY_LIMIT");
     await api().delete(`/graph/runs/${running.body.runId}`);
     await settle(running.body.runId);

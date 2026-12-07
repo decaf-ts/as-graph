@@ -12,8 +12,11 @@
  *   single-process boots still work; `task-engine` (Decaf core TaskEngine on
  *   the run adapter — Postgres, or Redis/Dragonfly through
  *   `GRAPH_TASK_ENGINE_REDIS_URL`) stays opt-in.
- * - `GRAPH_BUS` — `in-process` (default) or `redis` (Dragonfly/Redis pub/sub,
- *   `GRAPH_BUS_REDIS_URL`, else `GRAPH_REDIS_URL`).
+ * - `GRAPH_BUS` — `in-process` (default) or `redis` (Dragonfly/Redis via the
+ *   integration-owned transport, `GRAPH_BUS_REDIS_URL`, else `GRAPH_REDIS_URL`).
+ * - `GRAPH_BUS_TRANSPORT` — `auto` (default: the benchmarked winner, `streams`),
+ *   `pubsub` (low-latency/small fan-out) or `bullmq` (rejected: BullMQ stays the
+ *   run queue; the benchmark in `scripts/benchmark-run-bus.cjs` records why).
  * - `GRAPH_WORKER_CONCURRENCY` (4), `GRAPH_RUN_HEARTBEAT_MS` (10000),
  *   `GRAPH_RUN_LEASE_MS` (60000), `GRAPH_RUN_RECOVERY_INTERVAL_MS` (30000),
  *   `GRAPH_QUEUE_MAX_DEPTH` (unset: unlimited), and the
@@ -24,6 +27,10 @@ import { GraphExecutionError } from "../../engine/errors/GraphExecutionError";
 import type { GraphRunServiceOptions } from "../../engine/runs/GraphRunService";
 import { InlineGraphRunQueue, type GraphRunQueue } from "../../engine/runs/queue/GraphRunQueue";
 import { InProcessGraphRunBus, type GraphRunBus } from "../../engine/runs/bus/GraphRunBus";
+import {
+  DEFAULT_GRAPH_RUN_BUS_TRANSPORT,
+  type GraphRunBusTransport,
+} from "../../engine/runs/bus/IntegrationRedisGraphRunBus";
 import {
   GraphRunQuotaResolver,
   graphRunQuotaFromEnv,
@@ -86,6 +93,38 @@ export function resolveRunQueueKind(env: NodeJS.ProcessEnv): {
     return { kind: "bullmq", fallback: false };
   }
   return { kind: "inline", fallback: true };
+}
+
+/** The `GRAPH_BUS_TRANSPORT` values the resolver accepts. */
+export type GraphBusTransportKind = GraphRunBusTransport | "bullmq";
+
+/**
+ * Resolves the run-bus transport. `auto` selects the benchmarked winner
+ * (integration streams). BullMQ is the run queue, not a supported bus; it is
+ * rejected with an actionable message after being measured by
+ * `scripts/benchmark-run-bus.cjs`.
+ */
+export function resolveBusTransport(env: NodeJS.ProcessEnv): Exclude<GraphRunBusTransport, "auto"> {
+  const raw = (env["GRAPH_BUS_TRANSPORT"]?.trim().toLowerCase() || "auto") as GraphBusTransportKind;
+  if (raw === "bullmq") {
+    throw new GraphExecutionError(
+        "GRAPH_BUS_TRANSPORT=bullmq is not a supported run bus: BullMQ is the run QUEUE. " +
+        "The run-bus benchmark measured BullMQ-as-event-transport and selected the integration streams " +
+        "transport; use auto, pubsub or streams.",
+      "GRAPH_RUN_CONFIG_INVALID",
+      { name: "GRAPH_BUS_TRANSPORT", value: raw }
+    );
+  }
+  if (raw !== "auto" && raw !== "pubsub" && raw !== "streams") {
+    throw new GraphExecutionError(
+      `GRAPH_BUS_TRANSPORT must be auto, pubsub, streams or bullmq; got '${raw}'`,
+      "GRAPH_RUN_CONFIG_INVALID",
+      { name: "GRAPH_BUS_TRANSPORT", value: raw }
+    );
+  }
+  if (raw === "pubsub") return "pubsub";
+  if (raw === "streams") return "streams";
+  return DEFAULT_GRAPH_RUN_BUS_TRANSPORT;
 }
 
 /**
@@ -165,8 +204,13 @@ export async function graphRunInfrastructureFromEnv(
   const busKind = env["GRAPH_BUS"]?.trim().toLowerCase() || "in-process";
   let bus: GraphRunBus;
   if (busKind === "redis" || busKind === "dragonfly") {
-    const { RedisGraphRunBus } = await import("../../engine/runs/bus/RedisGraphRunBus");
-    bus = new RedisGraphRunBus(redisUrl(env, "GRAPH_BUS_REDIS_URL"));
+    const { IntegrationRedisGraphRunBus } = await import(
+      "../../engine/runs/bus/IntegrationRedisGraphRunBus"
+    );
+    bus = new IntegrationRedisGraphRunBus({
+      url: redisUrl(env, "GRAPH_BUS_REDIS_URL"),
+      transport: resolveBusTransport(env),
+    });
   } else if (busKind === "in-process") {
     if (role !== "all") {
       throw new GraphExecutionError(

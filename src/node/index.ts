@@ -33,10 +33,13 @@
 export * from "./base";
 export * from "./flow/break/node";
 export * from "./flow/error-boundary/node";
+export * from "./flow/stop-and-error/node";
 export * from "./flow/human-approval/node";
 export * from "./flow/if/node";
 export * from "./flow/switch/node";
 export * from "./utility/code/node";
+export * from "./utility/debug/node";
+export * from "./utility/debug/record";
 export * from "./utility/delay/node";
 export * from "./utility/log/node";
 export * from "./utility/map/node";
@@ -94,12 +97,16 @@ export * from "./io/xml/node";
 export * from "./io/read-binary-file/node";
 export * from "./io/read-binary-files/node";
 export * from "./io/write-binary-file/node";
+export * from "./io/compression/node";
 export * from "./devops/github/node";
 export * from "./devops/gitlab/node";
 export * from "./devops/crypto/node";
 export * from "./devops/jwt/node";
 export * from "./devops/execute-command/node";
 export * from "./devops/ftp/node";
+export * from "./devops/totp/node";
+export * from "./devops/ssh/node";
+export * from "./devops/git/node";
 export * from "./flow/execute-sub-workflow/node";
 export * from "./triggers/execute-workflow/node";
 export * from "./triggers/chat/node";
@@ -114,7 +121,12 @@ export * from "./triggers/rabbitmq/node";
 export * from "./triggers/redis/node";
 export * from "./triggers/sse/node";
 export * from "./triggers/postgres/node";
+export * from "./triggers/imap/node";
+export * from "./triggers/rss/node";
+export * from "./triggers/ical/node";
+export * from "./triggers/file/node";
 export * from "./flow/loop/foreach/node";
+export * from "./flow/loop/batches/node";
 export * from "./flow/loop/until/node";
 export * from "./flow/loop/while/node";
 export * from "./boundary/input/node";
@@ -124,10 +136,12 @@ import type { GraphNodeClass } from "./base";
 
 import { BreakFlowNode } from "./flow/break/node";
 import { ErrorBoundaryFlowNode } from "./flow/error-boundary/node";
+import { StopAndErrorFlowNode } from "./flow/stop-and-error/node";
 import { HumanApprovalFlowNode } from "./flow/human-approval/node";
 import { IfFlowNode } from "./flow/if/node";
 import { SwitchFlowNode } from "./flow/switch/node";
 import { CodeNode } from "./utility/code/node";
+import { UtilityDebugNode } from "./utility/debug/node";
 import { DelayFlowNode } from "./utility/delay/node";
 import { LogFlowNode } from "./utility/log/node";
 import { MapNode } from "./utility/map/node";
@@ -144,7 +158,12 @@ import { RabbitMqTriggerNode } from "./triggers/rabbitmq/node";
 import { RedisTriggerNode } from "./triggers/redis/node";
 import { SseTriggerNode } from "./triggers/sse/node";
 import { PostgresTriggerNode } from "./triggers/postgres/node";
+import { ImapTriggerNode } from "./triggers/imap/node";
+import { RssTriggerNode } from "./triggers/rss/node";
+import { ICalTriggerNode } from "./triggers/ical/node";
+import { FileTriggerNode } from "./triggers/file/node";
 import { GraphForeachLoopNode } from "./flow/loop/foreach/node";
+import { GraphBatchesLoopNode } from "./flow/loop/batches/node";
 import { GraphUntilLoopNode } from "./flow/loop/until/node";
 import { GraphWhileLoopNode } from "./flow/loop/while/node";
 import { GraphInputValueNode } from "./boundary/input/node";
@@ -208,8 +227,12 @@ import { XmlNode } from "./io/xml/node";
 import { ReadBinaryFileNode } from "./io/read-binary-file/node";
 import { ReadBinaryFilesNode } from "./io/read-binary-files/node";
 import { WriteBinaryFileNode } from "./io/write-binary-file/node";
+import { CompressionNode } from "./io/compression/node";
 import { GithubNode } from "./devops/github/node";
 import { GitlabNode } from "./devops/gitlab/node";
+import { TotpNode } from "./devops/totp/node";
+import { SshNode } from "./devops/ssh/node";
+import { GitNode } from "./devops/git/node";
 
 /**
  * All built-in trigger node constructors.
@@ -308,6 +331,7 @@ export const GRAPH_IO_NODES = [
   ReadBinaryFileNode,
   ReadBinaryFilesNode,
   WriteBinaryFileNode,
+  CompressionNode,
 ] as const;
 
 /**
@@ -334,7 +358,9 @@ export const GRAPH_BUILT_IN_NODE_CLASSES_BY_KIND: Record<string, GraphNodeClass>
   "core.utility.code": CodeNode,
   "core.flow.log": LogFlowNode,
   "core.utility.log": UtilityLogNode,
+  "core.utility.debug": UtilityDebugNode,
   "core.flow.break": BreakFlowNode,
+  "core.flow.stopAndError": StopAndErrorFlowNode,
   "core.data.set": SetNode,
   "core.data.merge": MergeNode,
   "core.data.filter": FilterNode,
@@ -369,6 +395,9 @@ export const GRAPH_BUILT_IN_NODE_CLASSES_BY_KIND: Record<string, GraphNodeClass>
   "core.devops.ftp": FtpNode,
   "core.devops.github": GithubNode,
   "core.devops.gitlab": GitlabNode,
+  "core.devops.totp": TotpNode,
+  "core.devops.ssh": SshNode,
+  "core.devops.git": GitNode,
   "core.comms.slack": SlackNode,
   "core.comms.telegram": TelegramNode,
   "core.comms.teams": TeamsNode,
@@ -395,6 +424,7 @@ export const GRAPH_BUILT_IN_NODE_CLASSES_BY_KIND: Record<string, GraphNodeClass>
   "core.io.readBinaryFile": ReadBinaryFileNode,
   "core.io.readBinaryFiles": ReadBinaryFilesNode,
   "core.io.writeBinaryFile": WriteBinaryFileNode,
+  "core.io.compression": CompressionNode,
   "core.flow.executeSubWorkflow": ExecuteSubWorkflowNode,
   "core.trigger.executeWorkflow": ExecuteWorkflowTriggerNode,
   "core.trigger.error": ErrorTriggerNode,
@@ -403,7 +433,12 @@ export const GRAPH_BUILT_IN_NODE_CLASSES_BY_KIND: Record<string, GraphNodeClass>
   "core.trigger.redis": RedisTriggerNode,
   "core.trigger.sse": SseTriggerNode,
   "core.trigger.postgres": PostgresTriggerNode,
+  "core.trigger.imap": ImapTriggerNode,
+  "core.trigger.rss": RssTriggerNode,
+  "core.trigger.ical": ICalTriggerNode,
+  "core.trigger.file": FileTriggerNode,
   "core.loop.foreach": GraphForeachLoopNode,
+  "core.loop.batches": GraphBatchesLoopNode,
   "core.loop.while": GraphWhileLoopNode,
   "core.loop.until": GraphUntilLoopNode,
 };

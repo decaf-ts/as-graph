@@ -25,6 +25,7 @@ import { GraphExecutionError } from "../../../../engine/errors/GraphExecutionErr
 import { assertChildRunSucceeded } from "../../child-run";
 import { GraphInputError } from "../../../../engine/errors/GraphInputError";
 import { GraphLoopLimitError } from "../../../../engine/errors/GraphLoopLimitError";
+import { GraphBreakSignal } from "../../../../engine/errors/GraphBreakSignal";
 import {
   extractLoopMetadata,
   resolveLoopMaxIterations,
@@ -112,6 +113,7 @@ export class GraphUntilLoopNode extends GraphNode<
 
     let state = input["state"];
     let iteration = 0;
+    let broken = false;
 
     await context.emit({ type: GraphExecutionEventType.LOOP_STARTED });
 
@@ -134,21 +136,42 @@ export class GraphUntilLoopNode extends GraphNode<
         iteration,
       });
 
-      const childResult = assertChildRunSucceeded(
-        await engine.execute(
-          bodyWorkflow,
-          { [bodyInputPort]: state, iteration },
-          {
-            parentRunId: context.runId,
-            path: [...context.path, `iteration:${iteration}`],
-            auth: context.auth,
-          },
-          context
-        ),
-        `until iteration ${iteration}`
-      );
+      try {
+        const childResult = assertChildRunSucceeded(
+          await engine.execute(
+            bodyWorkflow,
+            { [bodyInputPort]: state, iteration },
+            {
+              parentRunId: context.runId,
+              path: [...context.path, `iteration:${iteration}`],
+              auth: context.auth,
+            },
+            context
+          ),
+          `until iteration ${iteration}`
+        );
 
-      state = childResult.outputs[bodyOutputPort];
+        state = childResult.outputs[bodyOutputPort];
+      } catch (error) {
+        // A `GraphBreakSignal` raised by a `core.flow.break` in the body is
+        // loop-control flow, not a failure: terminate the loop early. The
+        // optional carried value becomes the final state, mirroring the
+        // Mastra while/until break step and the foreach node.
+        if (error instanceof GraphBreakSignal) {
+          const carried = (error.details as { value?: unknown } | undefined)
+            ?.value;
+          if (carried !== undefined) state = carried;
+          broken = true;
+          iteration++;
+          await context.emit({
+            type: GraphExecutionEventType.LOOP_ITERATION_COMPLETED,
+            iteration: iteration - 1,
+            metadata: { broken: true },
+          });
+          break;
+        }
+        throw error;
+      }
 
       await context.emit({
         type: GraphExecutionEventType.LOOP_ITERATION_COMPLETED,
@@ -172,7 +195,10 @@ export class GraphUntilLoopNode extends GraphNode<
       shouldStop = conditionResult;
     } while (!shouldStop);
 
-    await context.emit({ type: GraphExecutionEventType.LOOP_COMPLETED });
+    await context.emit({
+      type: GraphExecutionEventType.LOOP_COMPLETED,
+      metadata: { broken },
+    });
 
     return { state, iterations: iteration };
   }

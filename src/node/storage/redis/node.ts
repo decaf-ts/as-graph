@@ -30,7 +30,6 @@ import type {
 } from "../../../engine/types";
 import { GraphExecutionError } from "../../../engine/errors/GraphExecutionError";
 import type { GraphExecutionContext } from "../../../engine/execution/GraphExecutionContext";
-import { RedisAdapter } from "@decaf-ts/integrations/redis";
 import {
   asNonEmptyString,
   asNumber,
@@ -190,6 +189,11 @@ export class RedisNode extends GraphNode<RedisNodeInput, RedisNodeOutput> {
     const alias = `as-graph-redis-${Date.now()}-${Math.random()
       .toString(36)
       .slice(2)}`;
+    // Loaded lazily so importing the node classes (and the manifests/fixture
+    // registries that enumerate them) never triggers
+    // `@decaf-ts/integrations/redis`'s module-load `Adapter.setCurrent("redis")`
+    // side effect. Only an executing Redis node loads the adapter.
+    const { RedisAdapter } = await import("@decaf-ts/integrations/redis");
     const adapter = new RedisAdapter(
       {
         host,
@@ -205,8 +209,12 @@ export class RedisNode extends GraphNode<RedisNodeInput, RedisNodeOutput> {
       await adapter.initialize();
       const client = adapter.client as unknown as RedisClientLike;
       switch (operation) {
-        case "get":
-          return { result: decodeRedisValue(await client.get(scopedKey(key as string))) };
+        case "get": {
+          const decoded = decodeRedisValue(
+            await client.get(scopedKey(key as string))
+          );
+          return { result: decoded, value: decoded };
+        }
         case "set": {
           const ttl = asNumber(this.ttlSeconds);
           const result = await client.set(
@@ -233,12 +241,16 @@ export class RedisNode extends GraphNode<RedisNodeInput, RedisNodeOutput> {
           return { result: count, count };
         }
         case "lpop": {
-          const result = await client.lPop(scopedKey(key as string));
-          return { result: decodeRedisValue(result as string | null) };
+          const result = decodeRedisValue(
+            (await client.lPop(scopedKey(key as string))) as string | null
+          );
+          return { result, value: result };
         }
         case "rpop": {
-          const result = await client.rPop(scopedKey(key as string));
-          return { result: decodeRedisValue(result as string | null) };
+          const result = decodeRedisValue(
+            (await client.rPop(scopedKey(key as string))) as string | null
+          );
+          return { result, value: result };
         }
         case "lpush": {
           const count = await client.lPush(
@@ -256,7 +268,7 @@ export class RedisNode extends GraphNode<RedisNodeInput, RedisNodeOutput> {
         }
         case "publish": {
           const count = await client.publish(
-            channel ?? (key as string),
+            scopedKey(channel ?? (key as string)),
             encodeRedisValue(value)
           );
           return { result: count, count };

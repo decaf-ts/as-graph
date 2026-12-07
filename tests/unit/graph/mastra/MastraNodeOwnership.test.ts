@@ -43,10 +43,14 @@ import { document, node } from "../../../../src/workflows/builders";
 const PACKAGE_ROOT = resolve(__dirname, "../../../..");
 const SOURCE_ROOT = resolve(PACKAGE_ROOT, "src");
 
-/** The 89 engine-neutral kinds (SAA-1547 §2). */
-const NEUTRAL_KIND_COUNT = 89;
-/** The 39 Mastra-owned kinds (SAA-1547 §2, plus core.agent.subAgent). */
-const MASTRA_KIND_COUNT = 39;
+/** The 100 engine-neutral kinds (SAA-1547 §2, plus P4-01 batches/stopAndError, P4-03 compression/trigger kinds, P4-04 TOTP/SSH/local-Git kinds, and the P4-05 structured debug helper). */
+const NEUTRAL_KIND_COUNT = 100;
+/**
+ * The 43 Mastra-owned kinds (SAA-1547 §2, plus `core.agent.subAgent`,
+ * `core.agent.workspace`, `core.agent.knowledge`, `core.agent.a2a`, and the
+ * engine-bound `core.io.browser` node).
+ */
+const MASTRA_KIND_COUNT = 43;
 
 /** True when a class overrides the base `GraphNode.execute`. */
 function hasConcreteExecute(ctor: {
@@ -170,7 +174,7 @@ function localeKeysOf(value: unknown, keys = new Set<string>()): Set<string> {
 }
 
 describe("Mastra node catalogue ownership (SAA-1547 §2)", () => {
-  it("splits 128 built-in kinds into 89 neutral and 39 Mastra kinds", () => {
+  it("splits 143 built-in kinds into 100 neutral and 43 Mastra kinds", () => {
     expect(Object.keys(GRAPH_BUILT_IN_NODE_CLASSES_BY_KIND)).toHaveLength(
       NEUTRAL_KIND_COUNT
     );
@@ -325,6 +329,11 @@ describe("Mastra per-kind behaviour audit (SAA-1547 §7)", () => {
                       properties: { approved: { type: "boolean" } },
                     },
                   }
+                : {}),
+              // A2A needs a bound endpoint to run; the descriptor-only path
+              // emits a real `mastra.a2a` resource without touching the network.
+              ...(kind === "core.agent.a2a"
+                ? { name: "behaviour-a2a", url: "https://agent.example.com" }
                 : {}),
             }),
           ],

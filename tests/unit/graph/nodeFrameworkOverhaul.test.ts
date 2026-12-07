@@ -151,13 +151,13 @@ describe("node framework overhaul — removed kinds", () => {
     expect(GRAPH_BUILT_IN_NODE_CLASSES_BY_KIND).not.toHaveProperty(kind);
   });
 
-  it("registers exactly the 89 engine-neutral built-in kinds", () => {
-    expect(Object.keys(GRAPH_BUILT_IN_NODE_MANIFESTS_BY_KIND)).toHaveLength(89);
+  it("registers exactly the 100 engine-neutral built-in kinds", () => {
+    expect(Object.keys(GRAPH_BUILT_IN_NODE_MANIFESTS_BY_KIND)).toHaveLength(100);
   });
 
-  it("registers exactly the 39 Mastra-owned kinds alongside the neutral catalogue", () => {
-    expect(Object.keys(MASTRA_NODE_MANIFESTS_BY_KIND)).toHaveLength(39);
-    expect(Object.keys(MASTRA_NODE_CLASSES_BY_KIND)).toHaveLength(39);
+  it("registers exactly the 43 Mastra-owned kinds alongside the neutral catalogue", () => {
+    expect(Object.keys(MASTRA_NODE_MANIFESTS_BY_KIND)).toHaveLength(43);
+    expect(Object.keys(MASTRA_NODE_CLASSES_BY_KIND)).toHaveLength(43);
   });
 });
 
@@ -234,9 +234,11 @@ describe("node framework overhaul — per-node declarations", () => {
     expect(port.outputs.map((output) => output.id)).toEqual(["result"]);
   });
 
-  it("gives the delay node only its timeoutMs property plus input/output", () => {
+  it("gives the delay node its timeoutMs and resume-mode properties plus input/output", () => {
     const manifest = graphNodeManifest(DelayFlowNode);
     expect(manifest.inputs.map((port) => port.id).sort()).toEqual([
+      "resumeAt",
+      "resumeOn",
       "timeoutMs",
       "value",
     ]);

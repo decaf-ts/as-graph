@@ -303,4 +303,148 @@ describe("MastraEvalModels converters (SAA-836 O1)", () => {
       expect(mastraExperimentResultRowToModel({})).toBeUndefined();
     });
   });
+
+  describe("P2-06 extended experiment fields", () => {
+    it("projects the new experiment fields (versioning, grouping, provenance, tenancy)", () => {
+      const model = mastraExperimentRowToModel({
+        id: "exp-ext",
+        datasetId: "ds-1",
+        agentVersion: "v3",
+        experimentSetId: "set-1",
+        comparisonId: "cmp-1",
+        variantId: "variant-a",
+        trialIndex: 2.9,
+        metadata: { label: "baseline", nested: { revision: 4 } },
+        provenance: { source: "ci", commit: "abc123" },
+        runnerAttestation: { runnerId: "runner-1", signature: "sig" },
+        organizationId: "org-1",
+        projectId: "proj-1",
+        status: "completed",
+        totalItems: 5,
+        succeededCount: 4,
+        failedCount: 1,
+        createdAt: new Date("2026-02-01T10:00:00Z"),
+      });
+
+      expect(model).toBeDefined();
+      expect(model!.agentVersion).toBe("v3");
+      expect(model!.experimentSetId).toBe("set-1");
+      expect(model!.comparisonId).toBe("cmp-1");
+      expect(model!.variantId).toBe("variant-a");
+      expect(model!.trialIndex).toBe(2);
+      expect(model!.metadata).toEqual({ label: "baseline", nested: { revision: 4 } });
+      expect(model!.provenance).toEqual({ source: "ci", commit: "abc123" });
+      expect(model!.runnerAttestation).toEqual({
+        runnerId: "runner-1",
+        signature: "sig",
+      });
+      expect(model!.organizationId).toBe("org-1");
+      expect(model!.projectId).toBe("proj-1");
+      expect(model!.status).toBe("completed");
+      expect(model!.totalItems).toBe(5);
+      expect(model!.succeededCount).toBe(4);
+      expect(model!.failedCount).toBe(1);
+    });
+
+    it("degrades invalid new members and still floors status/counts", () => {
+      const model = mastraExperimentRowToModel({
+        id: "exp-ext",
+        agentVersion: "",
+        experimentSetId: 7,
+        comparisonId: null,
+        variantId: "",
+        trialIndex: Number.NaN,
+        metadata: { when: new Date(0) },
+        provenance: ["not", "an", "object"],
+        runnerAttestation: { fn: () => undefined },
+        organizationId: 9,
+        projectId: { not: "a string" },
+        status: 12,
+        totalItems: -1,
+        succeededCount: Number.NaN,
+        failedCount: -5,
+        skippedCount: undefined,
+        createdAt: new Date("2026-02-01T10:00:00Z"),
+      });
+
+      expect(model).toBeDefined();
+      expect(model!.agentVersion).toBeUndefined();
+      expect(model!.experimentSetId).toBeUndefined();
+      expect(model!.comparisonId).toBeUndefined();
+      expect(model!.variantId).toBeUndefined();
+      expect(model!.trialIndex).toBeUndefined();
+      expect(model!.metadata).toBeUndefined();
+      expect(model!.provenance).toBeUndefined();
+      expect(model!.runnerAttestation).toBeUndefined();
+      expect(model!.organizationId).toBeUndefined();
+      expect(model!.projectId).toBeUndefined();
+      expect(model!.status).toBe(MASTRA_EVAL_STATUS_UNKNOWN);
+      expect(model!.totalItems).toBe(0);
+      expect(model!.succeededCount).toBe(0);
+      expect(model!.failedCount).toBe(0);
+      expect(model!.skippedCount).toBe(0);
+    });
+  });
+
+  describe("P2-06 extended result fields", () => {
+    const resultDates = {
+      startedAt: new Date("2026-02-01T10:00:00Z"),
+      completedAt: new Date("2026-02-01T10:00:10Z"),
+      createdAt: new Date("2026-02-01T10:00:00Z"),
+    };
+
+    it("projects metadata, comment, toolMockReport, tenancy, and tags", () => {
+      const model = mastraExperimentResultRowToModel({
+        id: "res-ext",
+        experimentId: "exp-1",
+        itemId: "item-1",
+        metadata: { scenario: "refund" },
+        comment: "looks correct",
+        toolMockReport: { mocked: 2, unmocked: 0, failures: [] },
+        organizationId: "org-1",
+        projectId: "proj-1",
+        tags: ["needs-review", "flaky"],
+        status: "passed",
+        ...resultDates,
+      });
+
+      expect(model).toBeDefined();
+      expect(model!.metadata).toEqual({ scenario: "refund" });
+      expect(model!.comment).toBe("looks correct");
+      expect(model!.toolMockReport).toEqual({
+        mocked: 2,
+        unmocked: 0,
+        failures: [],
+      });
+      expect(model!.organizationId).toBe("org-1");
+      expect(model!.projectId).toBe("proj-1");
+      expect(model!.tags).toEqual(["needs-review", "flaky"]);
+      expect(model!.status).toBe("passed");
+    });
+
+    it("degrades invalid extended result members without losing the row", () => {
+      const model = mastraExperimentResultRowToModel({
+        id: "res-ext",
+        experimentId: "exp-1",
+        itemId: "item-1",
+        metadata: { when: new Date(0) },
+        comment: "",
+        toolMockReport: ["not", "an", "object"],
+        organizationId: 5,
+        projectId: "",
+        tags: ["ok", 7],
+        status: 3,
+        ...resultDates,
+      });
+
+      expect(model).toBeDefined();
+      expect(model!.metadata).toBeUndefined();
+      expect(model!.comment).toBeUndefined();
+      expect(model!.toolMockReport).toBeUndefined();
+      expect(model!.organizationId).toBeUndefined();
+      expect(model!.projectId).toBeUndefined();
+      expect(model!.tags).toBeUndefined();
+      expect(model!.status).toBe(MASTRA_EVAL_RESULT_STATUS_UNKNOWN);
+    });
+  });
 });

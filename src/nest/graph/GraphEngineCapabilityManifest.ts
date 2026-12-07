@@ -24,49 +24,20 @@ import {
 } from "../../dagster/constants";
 import { MASTRA_FEATURE_CAPABILITIES } from "../../mastra/MastraCapabilities";
 import { MASTRA_BACKEND_FLAVOUR } from "../../mastra/types";
+import {
+  GRAPH_ENGINE_FEATURE,
+  type GraphEngineCapabilityManifest,
+  type GraphEngineDescriptor,
+  type GraphEngineFeature,
+  type GraphEngineFeatureVerdict,
+} from "../../shared/graph/GraphEngineCapabilityContract";
 
-/**
- * The normalized per-feature verdict served by the manifest. C20 defines exactly
- * three verdicts; the wrapper tables' source spellings are normalized onto them
- * (`supported`/`SUPPORTED` → `SUPPORTED`, `not_supported`/`NOT-SUPPORTED` →
- * `NOT_SUPPORTED`, `extension_point`/`EXTENSION-POINT` → `EXTENSION_POINT`).
- */
-export type GraphEngineFeatureVerdict =
-  | "SUPPORTED"
-  | "NOT_SUPPORTED"
-  | "EXTENSION_POINT";
-
-/** One engine feature row served by the manifest (C20). */
-export interface GraphEngineFeature {
-  /** Feature identifier as declared by the engine's capability metadata. */
-  feature: string;
-  /** Normalized verdict (C20 three-value vocabulary). */
-  verdict: GraphEngineFeatureVerdict;
-  /** Static, reviewed human-readable detail; never dynamic engine output. */
-  detail?: string;
-}
-
-/** One engine entry served by the manifest (exact C20 shape). */
-export interface GraphEngineDescriptor {
-  /** Allowlisted engine id (the backend flavour). */
-  engineId: string;
-  /** Human-readable engine name. */
-  displayName: string;
-  /** Whether the engine executes in-process. */
-  local: boolean;
-  /** Pinned engine version the wrapper targets. */
-  pinnedEngineVersion: string;
-  /** Feature/verdict rows derived from the engine's capability metadata. */
-  capabilities: GraphEngineFeature[];
-}
-
-/** The top-level capability manifest served to the frontend (exact C20 shape). */
-export interface GraphEngineCapabilityManifest {
-  /** One entry per available (registered) engine. */
-  engines: GraphEngineDescriptor[];
-  /** Engine id the server defaults to. */
-  defaultEngineId: string;
-}
+export type {
+  GraphEngineCapabilityManifest,
+  GraphEngineDescriptor,
+  GraphEngineFeature,
+  GraphEngineFeatureVerdict,
+} from "../../shared/graph/GraphEngineCapabilityContract";
 
 /**
  * Pinned `@mastra/core` engine version. Kept here because the Mastra wrapper
@@ -107,6 +78,29 @@ const MASTRA_ENGINE_FEATURES: GraphEngineFeature[] =
     verdict: toGraphEngineFeatureVerdict(row.verdict),
     ...(row.detail !== undefined ? { detail: row.detail } : {}),
   }));
+
+/**
+ * The engine-level features the built-in local backend serves that are not part
+ * of the two-valued {@link GraphBackendCapabilities} projection: workflow
+ * authoring and execution, pinning, single-node Test step, credential providers
+ * and run-event streaming. Resume is the one local gap and stays explicitly
+ * NOT_SUPPORTED (the built-in backend has no `resume?()` extension) so the
+ * editor never offers a resume control it cannot honour.
+ */
+const LOCAL_STATIC_ENGINE_FEATURES: GraphEngineFeature[] = [
+  { feature: GRAPH_ENGINE_FEATURE.workflowCreate, verdict: "SUPPORTED" },
+  { feature: GRAPH_ENGINE_FEATURE.workflowUpdate, verdict: "SUPPORTED" },
+  { feature: GRAPH_ENGINE_FEATURE.workflowDelete, verdict: "SUPPORTED" },
+  { feature: GRAPH_ENGINE_FEATURE.workflowRun, verdict: "SUPPORTED" },
+  { feature: GRAPH_ENGINE_FEATURE.workflowResume, verdict: "NOT_SUPPORTED" },
+  { feature: GRAPH_ENGINE_FEATURE.pinning, verdict: "SUPPORTED" },
+  { feature: GRAPH_ENGINE_FEATURE.testStep, verdict: "SUPPORTED" },
+  {
+    feature: GRAPH_ENGINE_FEATURE.credentialProviders,
+    verdict: "EXTENSION_POINT",
+  },
+  { feature: GRAPH_ENGINE_FEATURE.runEventStream, verdict: "SUPPORTED" },
+];
 
 /**
  * Derives the local engine's feature rows from the engine-agnostic
@@ -167,8 +161,10 @@ const BUILT_IN_ENGINE_CAPABILITY_SOURCES: Record<
     engineId: GRAPH_LOCAL_EXECUTION_BACKEND,
     displayName: "Local (built-in)",
     pinnedEngineVersion: "built-in",
-    features: (backend) =>
-      localEngineFeatures(resolveGraphBackendCapabilities(backend)),
+    features: (backend) => [
+      ...localEngineFeatures(resolveGraphBackendCapabilities(backend)),
+      ...LOCAL_STATIC_ENGINE_FEATURES,
+    ],
   },
   [DAGSTER_BACKEND_FLAVOUR]: {
     engineId: DAGSTER_BACKEND_FLAVOUR,

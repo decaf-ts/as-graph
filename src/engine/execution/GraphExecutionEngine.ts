@@ -40,8 +40,15 @@ import {
 import {
   GraphExecutionEventType,
   GraphExecutionStatus,
+  isGraphJsonSafeValue,
+  isGraphTestStepTarget,
+  isGraphWorkflowDocumentShape,
 } from "../../shared/graph";
-import { GraphExecutionError, GraphRunCancelledError } from "../errors";
+import {
+  GraphExecutionError,
+  GraphPinningError,
+  GraphRunCancelledError,
+} from "../errors";
 import { graphNodeRequiresMastraEngine } from "./GraphNodeEngineRequirements";
 import {
   GraphNodeCredentialResolver,
@@ -67,7 +74,12 @@ import {
 import type { GraphCredentialAuthorizer } from "../validation/GraphCredentialReferenceValidator";
 import type { GraphWorkflowValidationResult } from "../validation/GraphValidationIssue";
 import { GraphDocumentValidationError } from "../validation/GraphValidationErrors";
-import { createGraphValueRepository } from "../store/GraphValueRepository";
+import {
+  createGraphValueRepository,
+  type GraphValueRepository,
+} from "../store/GraphValueRepository";
+import type { GraphExecutionPlan } from "../planning/GraphExecutionPlan";
+import type { GraphRun } from "../runs/types";
 import { GraphPinningService } from "../pinning/GraphPinningService";
 import { GraphPinningPolicy } from "../pinning/GraphPinningPolicy";
 import { GraphPinningDependencyResolver } from "../pinning/GraphPinningDependencyResolver";
@@ -100,6 +112,12 @@ import {
   mergeGraphAuthData,
   type GraphNamespaceMatchOptions,
 } from "../auth";
+import {
+  buildGraphTestStepScope,
+  resolveGraphTestStepBudget,
+  type GraphTestStepExecutionRequest,
+  type GraphTestStepExecutionResult,
+} from "../runs/GraphTestStep";
 
 /**
  * Facade-owned backend-config keys the facade is the sole authority for. A value
@@ -805,6 +823,183 @@ export class GraphExecutionEngine
   }
 
   /**
+   * Executes a single-node/subgraph "Test step" (SAA-2595 / P1-06, UI1).
+   *
+   * The source document is validated through the same nine-stage gate as a
+   * normal run, then an isolated synthetic document containing only the target
+   * nodes is built: edges inside the selection are preserved, every incoming
+   * data edge is turned into a boundary input seeded from the caller's
+   * `upstream`/`inputs`/`nodeInputs` data, and every outgoing data edge becomes
+   * a Test-step output. The synthetic document then runs through
+   * {@link execute}, so local/Mastra backends, planning, events, abort handling
+   * and loop/sub-workflow budgets are identical to a full run. The caller's
+   * document is never mutated, pinned, cached, or persisted.
+   *
+   * @param request - The target selection, injected upstream data, and budget.
+   * @param args - Optional decaf contextual arguments (principal/context).
+   * @returns The execution result plus Test-step selection/budget accounting.
+   * @throws {GraphExecutionError} `GRAPH_NODE_NOT_FOUND` for an unknown target
+   *   node, `GRAPH_DOCUMENT_VALIDATION_ERROR` for an invalid request/selection,
+   *   or `GRAPH_RUN_TIMEOUT` when the wall-clock budget is exhausted.
+   * @throws {GraphDocumentValidationError} when the source document (or its
+   *   isolated projection) fails the validation gate.
+   */
+  async executeTestStep(
+    request: GraphTestStepExecutionRequest,
+    ...args: MaybeContextualArg<Context>
+  ): Promise<GraphTestStepExecutionResult> {
+    const { log, ctx } = (
+      await this.logCtx(args, "executeTestStep", true)
+    ).for(this.executeTestStep);
+    if (!request || typeof request !== "object" || Array.isArray(request)) {
+      throw new GraphExecutionError(
+        "Graph test step request must be an object carrying a target selection",
+        "GRAPH_DOCUMENT_VALIDATION_ERROR"
+      );
+    }
+    if (!isGraphTestStepTarget(request.target)) {
+      throw new GraphExecutionError(
+        "Graph test step request must select a non-empty, duplicate-free list of target node ids",
+        "GRAPH_DOCUMENT_VALIDATION_ERROR"
+      );
+    }
+    const targetNodeIds = request.target.nodeIds;
+    const hasWorkflow = request.workflow !== undefined;
+    const hasWorkflowId = request.workflowId !== undefined;
+    if (hasWorkflow === hasWorkflowId) {
+      throw new GraphExecutionError(
+        "Graph test step request must supply either an inline workflow document or a saved workflowId, not both",
+        "GRAPH_DOCUMENT_VALIDATION_ERROR"
+      );
+    }
+    for (const [label, value] of [
+      ["upstream", request.upstream],
+      ["inputs", request.inputs],
+      ["nodeInputs", request.nodeInputs],
+    ] as const) {
+      if (value !== undefined && !isGraphJsonSafeValue(value)) {
+        throw new GraphExecutionError(
+          `Graph test step ${label} must be JSON-safe`,
+          "GRAPH_DOCUMENT_VALIDATION_ERROR"
+        );
+      }
+    }
+
+    const submitted =
+      request.workflow ??
+      (await this.getWorkflow(request.workflowId as string, ...args));
+    if (!isGraphWorkflowDocumentShape(submitted)) {
+      throw new GraphExecutionError(
+        "Graph test step request carries a payload that is not a canonical GraphWorkflowDocument",
+        "GRAPH_DOCUMENT_VALIDATION_ERROR"
+      );
+    }
+    // Canvas-authored loop bodies may arrive chained from the loop's body-entry
+    // port; normalize to the canonical nested form exactly like `execute` does.
+    const source = graphNestLoopBodies(submitted).document;
+    log.debug(
+      `Executing graph test step on '${source.id}' for ${new Set(targetNodeIds).size} node(s)`
+    );
+
+    const validation = await this.documentValidator.validate(source, 0, ctx);
+    if (!validation.valid || !validation.resolved) {
+      throw new GraphDocumentValidationError(
+        `Graph workflow document '${source.id}' failed validation with ${validation.issues.length} issue(s)`,
+        validation.issues
+      );
+    }
+
+    const { maxNodes, maxDurationMs } = resolveGraphTestStepBudget(
+      request.budget
+    );
+    if (new Set(targetNodeIds).size > maxNodes) {
+      throw new GraphExecutionError(
+        `Graph test step selection of ${new Set(targetNodeIds).size} node(s) exceeds the budget of ${maxNodes}`,
+        "GRAPH_DOCUMENT_VALIDATION_ERROR",
+        { workflowId: source.id, maxNodes }
+      );
+    }
+
+    const scope = buildGraphTestStepScope(source, validation.resolved, request);
+    const runId = this.generateRunId();
+    // A unique synthetic id keeps the Mastra translated-catalogue entry and the
+    // pin/cache key space for the source workflow untouched (no document or pin
+    // mutation from a debug-only execution).
+    scope.document.id = `${source.id}::test-step::${runId}`;
+    scope.document.name = `${source.name} (test step)`;
+
+    let timedOut = false;
+    const controller = new AbortController();
+    const forwardAbort = (): void => controller.abort();
+    if (request.abortSignal) {
+      if (request.abortSignal.aborted) controller.abort();
+      else
+        request.abortSignal.addEventListener("abort", forwardAbort, {
+          once: true,
+        });
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, maxDurationMs);
+    timer.unref?.();
+
+    const budgetError = (): GraphExecutionError =>
+      new GraphExecutionError(
+        `Graph test step '${source.id}' exceeded its ${maxDurationMs}ms budget`,
+        "GRAPH_RUN_TIMEOUT",
+        { runId, workflowId: source.id, maxDurationMs }
+      );
+
+    const options: GraphExecutionOptions = {
+      runId,
+      usePinnedValues: false,
+      ...(request.concurrency !== undefined
+        ? { concurrency: request.concurrency }
+        : {}),
+      metadata: {
+        ...(request.metadata ?? {}),
+        testStep: true,
+        testStepSourceWorkflowId: source.id,
+      },
+      abortSignal: controller.signal,
+    };
+
+    const startedMs = Date.now();
+    try {
+      let result: GraphExecutionResult;
+      try {
+        result = await this.execute(
+          scope.document,
+          scope.inputs,
+          options,
+          ...args
+        );
+      } catch (error) {
+        if (timedOut) throw budgetError();
+        throw error;
+      }
+      if (timedOut) throw budgetError();
+      return {
+        ...result,
+        testStep: {
+          sourceWorkflowId: source.id,
+          targetNodeIds: scope.targetNodeIds,
+          nodesSelected: scope.targetNodeIds.length,
+          maxNodes,
+          maxDurationMs,
+          durationMs: Date.now() - startedMs,
+          missingUpstream: scope.missingUpstream,
+          injectedNodeIds: scope.injectedNodeIds,
+        },
+      };
+    } finally {
+      clearTimeout(timer);
+      request.abortSignal?.removeEventListener("abort", forwardAbort);
+    }
+  }
+
+  /**
    * The active pluggable execution backend. Exposed so the run lifecycle service
    * can delegate optional backend extensions (e.g. the SAA-196 resume extension)
    * without re-resolving the configured backend.
@@ -1028,9 +1223,78 @@ export class GraphExecutionEngine
    * from a prior successful execution of the same workflow.
    */
   async pinNode(options: GraphPinNodeOptions): Promise<void> {
-    const service = this.createPinningService();
+    const service = await this.createPinningService();
     await service.pinNode(options);
     await this.emitPinningEvent(options.nodeId, GraphExecutionEventType.NODE_PINNED);
+  }
+
+  /**
+   * Pins a node of a completed run, deriving its execution plan from the
+   * run's document. This is the run-scoped entrypoint the HTTP run controller
+   * exposes, so a client pins against the data a run actually produced instead
+   * of submitting a document, plan and result itself.
+   *
+   * @param run - The completed run whose node is pinned.
+   * @param nodeId - The node to pin.
+   * @param options - Optional dependency inclusion and namespace.
+   * @throws {GraphExecutionError} when the run has no completed result.
+   */
+  async pinRunNode(
+    run: GraphRun,
+    nodeId: string,
+    options: { includeDependencies?: boolean; namespace?: string } = {},
+    ...args: MaybeContextualArg<Context>
+  ): Promise<void> {
+    const result = run.result;
+    if (!result || !result.document) {
+      throw new GraphPinningError(
+        `Graph run '${run.runId}' has no completed result to pin from`,
+        { runId: run.runId }
+      );
+    }
+    const plan = await this.planDocument(result.document, ...args);
+    await this.pinNode({
+      document: result.document,
+      plan,
+      result,
+      nodeId,
+      ...(options.includeDependencies !== undefined
+        ? { includeDependencies: options.includeDependencies }
+        : {}),
+      ...(options.namespace !== undefined
+        ? { namespace: options.namespace }
+        : {}),
+    });
+  }
+
+  /**
+   * Removes every pinned value for a node of a completed run. Unpinning does
+   * not need the run: a node's pin is addressed by workflow and node id, so
+   * this keeps working after the run's data has been pruned.
+   *
+   * @param run - The run whose node is unpinned (used for the workflow id).
+   * @param nodeId - The node to unpin.
+   * @param options - Optional namespace partition.
+   * @returns The number of pinned values removed.
+   */
+  async unpinRunNode(
+    run: GraphRun,
+    nodeId: string,
+    options: { namespace?: string } = {}
+  ): Promise<number> {
+    const service = await this.createPinningService();
+    const removed = await service.unpinNodeValues(
+      run.workflowId,
+      nodeId,
+      options.namespace
+    );
+    if (removed > 0) {
+      await this.emitPinningEvent(
+        nodeId,
+        GraphExecutionEventType.NODE_UNPINNED
+      );
+    }
+    return removed;
   }
 
   /**
@@ -1040,24 +1304,66 @@ export class GraphExecutionEngine
    * @returns The number of expired pins removed.
    */
   async sweepExpiredPins(now: Date = new Date()): Promise<number> {
-    return this.createPinningService().sweepExpired(now);
+    return (await this.createPinningService()).sweepExpired(now);
   }
 
   /**
    * Unpins a node by its fingerprint.
    */
   async unpinNode(options: GraphUnpinNodeOptions): Promise<void> {
-    const service = this.createPinningService();
+    const service = await this.createPinningService();
     await service.unpinNode(options);
     await this.emitPinningEvent(options.nodeId, GraphExecutionEventType.NODE_UNPINNED);
   }
 
   /**
-   * Creates a {@link GraphPinningService} backed by this engine's value store
-   * adapter.
+   * Validates and plans a canonical document exactly as {@link execute} does,
+   * without running it. Used by the run-scoped pinning entrypoints so a pin
+   * derives the same plan the run used.
+   *
+   * @param submitted - The canonical document to plan.
+   * @returns The resolved execution plan.
+   * @throws {GraphDocumentValidationError} when the document fails validation.
    */
-  private createPinningService(): GraphPinningService {
-    const store = createGraphValueRepository(this.valueAdapter);
+  async planDocument(
+    submitted: GraphWorkflowDocument,
+    ...args: MaybeContextualArg<Context>
+  ): Promise<GraphExecutionPlan> {
+    const document = graphNestLoopBodies(submitted).document;
+    const { ctx } = (await this.logCtx(args, "plan", true)).for(
+      this.planDocument
+    );
+    const validation = await this.documentValidator.validate(document, 0, ctx);
+    if (!validation.valid || !validation.resolved) {
+      throw new GraphDocumentValidationError(
+        `Graph workflow document '${document.id}' failed validation with ${validation.issues.length} issue(s)`,
+        validation.issues
+      );
+    }
+    return this.planner.plan(validation.resolved, ctx);
+  }
+
+  /**
+   * Creates a {@link GraphPinningService} backed by the active backend's
+   * dedicated pin store when it exposes one (the Mastra lane routes pins to
+   * its `pins` persistence layer), falling back to the engine value adapter
+   * for backends without a pin store (the local lane).
+   */
+  private async createPinningService(): Promise<GraphPinningService> {
+    let store: GraphValueRepository | undefined;
+    const backend = this.client?.backend as
+      | {
+          pinningStore?: () => Promise<GraphValueRepository | undefined>;
+        }
+      | undefined;
+    if (backend && typeof backend.pinningStore === "function") {
+      try {
+        store = await backend.pinningStore();
+      } catch {
+        store = undefined;
+      }
+    }
+    store ??= createGraphValueRepository(this.valueAdapter);
     return new GraphPinningService(
       store,
       new GraphPinningPolicy(),

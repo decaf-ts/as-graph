@@ -28,6 +28,7 @@ export const GRAPH_LOOP_BODY_EXIT_PORT = "loop";
 /** Body-entry port per loop kind: the port the first body node hangs off. */
 export const GRAPH_LOOP_BODY_ENTRY_PORTS: Readonly<Record<string, string>> = {
   "core.loop.foreach": "item",
+  "core.loop.batches": "batch",
   "core.loop.while": "body",
   "core.loop.until": "body",
 };
@@ -90,6 +91,12 @@ export function graphLoopBodyBoundaryOf(loop: GraphNodeInstance): {
   if (loop.kind === "core.loop.foreach") {
     return {
       input: stringParameter(loop, "itemPort", "item"),
+      output: stringParameter(loop, "resultPort", "result"),
+    };
+  }
+  if (loop.kind === "core.loop.batches") {
+    return {
+      input: stringParameter(loop, "itemPort", "batch"),
       output: stringParameter(loop, "resultPort", "result"),
     };
   }

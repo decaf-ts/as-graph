@@ -1,7 +1,7 @@
 /**
  * @module as-graph/tests/unit/graph/GraphBuiltInRegistrations.test
  * @summary Unit tests for the built-in graph node registrations.
- * @description Validates the 128 built-in kinds as manifest+executor pairs,
+ * @description Validates the 143 built-in kinds as manifest+executor pairs,
  * the built-in catalogue registration with and without an engine, the built-in
  * visual-family conformance proofs against the DECAF-32 §21 visual contract /
  * §22.2 node-kind taxonomy (categories, colors, icons and the §21.8.2
@@ -71,6 +71,14 @@ const GRAPH_3B_BRAND_IO_COLORS: Record<string, string> = {
   "core.io.googleCalendar": "#4285f4",
 };
 
+/**
+ * P4-01 flow-control kinds that intentionally carry a node-specific colour
+ * instead of the Flow Control category base (stop-and-error is a hard failure).
+ */
+const GRAPH_P4_FLOW_CONTROL_COLORS: Record<string, string> = {
+  "core.flow.stopAndError": "#ef4444",
+};
+
 const GRAPH_M6_AGENT_SUPPLIER_ICONS: Record<string, string> = {
   "core.agent.trigger.slack": "ti-brand-slack",
   "core.agent.trigger.discord": "ti-brand-discord",
@@ -114,8 +122,8 @@ async function buildBuiltInCatalogue(): Promise<GraphNodeCatalogue> {
 describe("GraphBuiltInRegistrations", () => {
   it("resolves each built-in kind's manifest+executor conformance pair", async () => {
     const catalogue = await buildBuiltInCatalogue();
-    expect(Object.keys(GRAPH_BUILT_IN_NODE_MANIFESTS_BY_KIND).length).toBe(89);
-    expect(Object.keys(MASTRA_NODE_MANIFESTS_BY_KIND).length).toBe(39);
+    expect(Object.keys(GRAPH_BUILT_IN_NODE_MANIFESTS_BY_KIND).length).toBe(100);
+    expect(Object.keys(MASTRA_NODE_MANIFESTS_BY_KIND).length).toBe(43);
     for (const manifest of ALL_BUILT_IN_MANIFESTS) {
       expect(await catalogue.has(manifest.kind)).toBe(true);
       expect(await catalogue.getManifest(manifest.kind)).toStrictEqual(manifest);
@@ -124,17 +132,17 @@ describe("GraphBuiltInRegistrations", () => {
         Function
       );
     }
-    expect(catalogue.size).toBe(128);
+    expect(catalogue.size).toBe(143);
   });
 
   it("registers every built-in kind through registerBuiltInGraphNodes and re-registers them through registerEngineBoundGraphNodes with replace:true", async () => {
     const catalogue = freshCatalogue();
-    // registerBuiltInGraphNodes registers the 89 engine-neutral built-ins with
+    // registerBuiltInGraphNodes registers the 100 engine-neutral built-ins with
     // no engine argument: each executor derives from the node class's static
-    // execute. The 39 Mastra-owned kinds register separately from the backend's
+    // execute. The 43 Mastra-owned kinds register separately from the backend's
     // node registrations.
     await registerBuiltInGraphNodes(catalogue);
-    expect(catalogue.size).toBe(89);
+    expect(catalogue.size).toBe(100);
     for (const kind of Object.keys(GRAPH_BUILT_IN_NODE_CLASSES_BY_KIND)) {
       expect(await catalogue.has(kind)).toBe(true);
       expect((await catalogue.getManifest(kind)).kind).toBe(kind);
@@ -160,11 +168,11 @@ describe("GraphBuiltInRegistrations", () => {
     await expect(
       registerEngineBoundGraphNodes(catalogue, engine)
     ).resolves.toBeDefined();
-    expect(catalogue.size).toBe(89);
+    expect(catalogue.size).toBe(100);
     for (const registration of new MastraGraphExecutionBackend().nodeRegistrations()) {
       await catalogue.register(registration);
     }
-    expect(catalogue.size).toBe(128);
+    expect(catalogue.size).toBe(143);
   });
 
   it("drives a built-in node through its registered executor and the node class's instance execute", async () => {
@@ -244,6 +252,9 @@ describe("GraphBuiltInRegistrations", () => {
       "core.devops.ftp",
       "core.devops.github",
       "core.devops.gitlab",
+      "core.devops.totp",
+      "core.devops.ssh",
+      "core.devops.git",
       "core.comms.slack",
       "core.comms.telegram",
       "core.comms.teams",
@@ -270,6 +281,7 @@ describe("GraphBuiltInRegistrations", () => {
       "core.io.readBinaryFile",
       "core.io.readBinaryFiles",
       "core.io.writeBinaryFile",
+      "core.io.compression",
       "core.io.respondToWebhook",
       "core.flow.executeSubWorkflow",
       "core.trigger.executeWorkflow",
@@ -279,6 +291,10 @@ describe("GraphBuiltInRegistrations", () => {
       "core.trigger.redis",
       "core.trigger.sse",
       "core.trigger.postgres",
+      "core.trigger.imap",
+      "core.trigger.rss",
+      "core.trigger.ical",
+      "core.trigger.file",
       "core.trigger.manual",
       "core.trigger.webhook",
       "core.trigger.schedule",
@@ -294,18 +310,22 @@ describe("GraphBuiltInRegistrations", () => {
       "core.utility.code",
       "core.flow.log",
       "core.utility.log",
+      "core.utility.debug",
       "core.flow.break",
+      "core.flow.stopAndError",
       "core.loop.foreach",
+      "core.loop.batches",
       "core.loop.while",
       "core.loop.until",
     ]);
     for (const kind of Object.keys(GRAPH_BUILT_IN_NODE_MANIFESTS_BY_KIND)) {
       expect(GRAPH_BUILT_IN_NODE_MANIFESTS_BY_KIND[kind].kind).toBe(kind);
     }
-    // The 39 Mastra-owned kinds are a separate ownership surface.
+    // The 43 Mastra-owned kinds are a separate ownership surface.
     expect(MASTRA_NODE_MANIFESTS.map((manifest) => manifest.kind)).toEqual([
       "core.agent",
       "core.agent.subAgent",
+      "core.agent.a2a",
       "core.agent.tool",
       "core.agent.toolSelector",
       "core.agent.hook",
@@ -314,10 +334,12 @@ describe("GraphBuiltInRegistrations", () => {
       "core.agent.skill",
       "core.agent.skillSelector",
       "core.agent.sandbox",
+      "core.agent.workspace",
       "core.agent.scorer",
       "core.agent.scorerSelector",
       "core.agent.memory",
       "core.agent.memorySelector",
+      "core.agent.knowledge",
       "core.agent.embedding",
       "core.agent.vectorStore",
       "core.agent.retriever",
@@ -343,6 +365,7 @@ describe("GraphBuiltInRegistrations", () => {
       "core.agent.response.telegram",
       "core.agent.response.teams",
       "core.agent.voice",
+      "core.io.browser",
     ]);
     for (const kind of Object.keys(MASTRA_NODE_MANIFESTS_BY_KIND)) {
       expect(MASTRA_NODE_MANIFESTS_BY_KIND[kind].kind).toBe(kind);
@@ -573,8 +596,8 @@ describe("Global built-in exhaustive kind catalogue and visual conformance", () 
   it("rejects re-registering a built-in kind and replaces the reject path with an explicit replacement policy", async () => {
     const registrations = builtInGraphNodeRegistrations();
     const mastraRegistrations = new MastraGraphExecutionBackend().nodeRegistrations();
-    expect(registrations.length).toBe(89);
-    expect(mastraRegistrations.length).toBe(39);
+    expect(registrations.length).toBe(100);
+    expect(mastraRegistrations.length).toBe(43);
     const catalogue = await buildBuiltInCatalogue();
     const all = [...registrations, ...mastraRegistrations];
     expect(() => catalogue.register(all[0] as never)).toThrow(
@@ -669,6 +692,20 @@ describe("Global built-in exhaustive kind catalogue and visual conformance", () 
         // while the IO category style stays registered for palette grouping.
         expect(manifest.display.color).toBe(
           GRAPH_3B_BRAND_IO_COLORS[manifest.kind]
+        );
+        expect(graphCategoryStyleOf(family).color).toBeTruthy();
+        expect(manifest.display.icon?.type).toBe("catalogue");
+        expect((manifest.display.icon as { name?: string }).name).toMatch(
+          /^ti-[a-z0-9-]+$/
+        );
+      } else if (
+        family === "Flow Control" &&
+        GRAPH_P4_FLOW_CONTROL_COLORS[manifest.kind]
+      ) {
+        // P4-01: stop-and-error carries its own failure colour; the Flow
+        // Control category style stays registered for palette grouping.
+        expect(manifest.display.color).toBe(
+          GRAPH_P4_FLOW_CONTROL_COLORS[manifest.kind]
         );
         expect(graphCategoryStyleOf(family).color).toBeTruthy();
         expect(manifest.display.icon?.type).toBe("catalogue");
@@ -838,6 +875,18 @@ describe("Global built-in exhaustive kind catalogue and visual conformance", () 
         expect(graphCategoryStyleOf(family).color).toBeTruthy();
         expect(manifest.display.icon?.type).toBe("catalogue");
         expect(manifest.display.icon?.name).toMatch(/^ti-[a-z0-9-]+$/);
+      } else if (
+        family === "Flow Control" &&
+        GRAPH_P4_FLOW_CONTROL_COLORS[manifest.kind]
+      ) {
+        // P4-01: stop-and-error carries its own failure colour; the Flow
+        // Control category style stays registered for palette grouping.
+        expect(manifest.display.color).toBe(
+          GRAPH_P4_FLOW_CONTROL_COLORS[manifest.kind]
+        );
+        expect(graphCategoryStyleOf(family).color).toBeTruthy();
+        expect(manifest.display.icon?.type).toBe("catalogue");
+        expect(manifest.display.icon?.name).toMatch(/^ti-[a-z0-9-]+$/);
       } else {
         // D7/G3-22: the manifest display is the single authority for the
         // category base colour — every node of a category shares it.
@@ -846,7 +895,7 @@ describe("Global built-in exhaustive kind catalogue and visual conformance", () 
         expect(manifest.display.icon?.name).toMatch(/^ti-[a-z0-9-]+$/);
       }
     }
-    // the 128 built-ins present exactly these eleven families
+    // the 143 built-ins present exactly these eleven families
     expect([...families].sort()).toEqual([
       "Agent",
       "Boundary",

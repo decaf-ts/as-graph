@@ -87,6 +87,51 @@ export const DAGSTER_CAPABILITY_TABLE: DagsterCapabilityRow[] = [
       "Read-only driver: does not author Dagster ops for custom node kinds.",
   },
   {
+    feature: "workflowCreate",
+    verdict: "not_supported",
+    detail: "Read-only driver: does not author or register Dagster workflows.",
+  },
+  {
+    feature: "workflowUpdate",
+    verdict: "not_supported",
+    detail: "Read-only driver: does not edit or replace deployed Dagster jobs.",
+  },
+  {
+    feature: "workflowDelete",
+    verdict: "not_supported",
+    detail: "Read-only driver: does not remove deployed Dagster jobs.",
+  },
+  {
+    feature: "workflowResume",
+    verdict: "not_supported",
+    detail:
+      "Read-only driver: does not suspend or resume runs; OSS Dagster has no suspend/resume primitive.",
+  },
+  {
+    feature: "pinning",
+    verdict: "not_supported",
+    detail:
+      "Read-only driver: does not pin or reuse node outputs; replay uses Dagster's own run records.",
+  },
+  {
+    feature: "stepPerNode",
+    verdict: "not_supported",
+    detail:
+      "Read-only driver: does not compile workflow nodes into execution steps.",
+  },
+  {
+    feature: "testStep",
+    verdict: "not_supported",
+    detail:
+      "Read-only deployment target: does not execute ad-hoc single-node or subgraph tests of canonical documents.",
+  },
+  {
+    feature: "credentialProviders",
+    verdict: "not_supported",
+    detail:
+      "Read-only driver: resolves no node credentials; deployed jobs own their own configuration.",
+  },
+  {
     feature: "list / inspect existing workflows",
     verdict: "supported",
     detail:

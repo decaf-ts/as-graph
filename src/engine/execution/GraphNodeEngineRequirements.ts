@@ -16,15 +16,27 @@
 export const GRAPH_MASTRA_ONLY_KIND_PREFIX = "core.agent";
 
 /**
- * Whether a node kind requires the mastra engine. The agent node (`core.agent`)
- * and its family kinds (`core.agent.tool`, `core.agent.scorer`, …) return
- * `true`; every general-engine structural/utility/flow kind returns `false`.
+ * Additional engine-bound kinds that live in the Mastra node family without
+ * using the `core.agent` prefix. `core.io.browser` is implemented by the
+ * `as-graph/mastra` browser node and can only run on the Mastra engine because
+ * it needs the run-scoped browser provider.
+ */
+export const GRAPH_MASTRA_ONLY_KINDS: ReadonlySet<string> = new Set([
+  "core.io.browser",
+]);
+
+/**
+ * Whether a node kind requires the mastra engine. The agent node (`core.agent`),
+ * its family kinds (`core.agent.tool`, `core.agent.scorer`, …), and the
+ * engine-bound Mastra IO kinds (`core.io.browser`) return `true`; every
+ * general-engine structural/utility/flow kind returns `false`.
  *
  * @param kind - The node kind discriminator.
  * @returns `true` when only the mastra engine can execute the kind.
  */
 export function graphNodeRequiresMastraEngine(kind: string): boolean {
   return (
+    GRAPH_MASTRA_ONLY_KINDS.has(kind) ||
     kind === GRAPH_MASTRA_ONLY_KIND_PREFIX ||
     kind.startsWith(`${GRAPH_MASTRA_ONLY_KIND_PREFIX}.`)
   );

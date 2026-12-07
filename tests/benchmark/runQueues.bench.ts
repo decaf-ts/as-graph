@@ -91,6 +91,18 @@ async function variantQueue(prefix: string): Promise<{
       return { makeQueue: async () => undefined as never, cleanup: async () => undefined };
     case "task-engine-postgres": {
       if (!POSTGRES) throw new Error("GRAPH_IT_POSTGRES_URL is not set");
+      if (!DRAGONFLY) throw new Error("GRAPH_IT_DRAGONFLY_URL is not set");
+      // The Dragonfly run bus imports `@decaf-ts/integrations/redis`, whose
+      // adapter module makes the Redis flavour current. Register a real Redis
+      // adapter against Dragonfly first (then create the Postgres adapter, so
+      // TypeORM is current) so `Adapter.get("redis")` resolves instead of
+      // throwing `No Adapter registered under redis`.
+      const { RedisAdapter } = await import("@decaf-ts/integrations/redis");
+      const busAdapter = new (RedisAdapter as unknown as new (conf: unknown, alias: string) => {
+        initialize(): Promise<void>;
+        shutdown(): Promise<void>;
+      })({ url: DRAGONFLY, prefix }, `graph-bench-bus-${randomUUID()}`);
+      await busAdapter.initialize();
       const { createTypeormGraphAdapter } = await import("../../src/typeorm");
       const adapter = await createTypeormGraphAdapter({
         dataSource: {
@@ -110,6 +122,7 @@ async function variantQueue(prefix: string): Promise<{
           const client = (adapter as unknown as { client: { query(q: string, v: unknown[]): Promise<unknown> } }).client;
           await client.query(`DELETE FROM "task_event" WHERE "ts" >= $1`, [started]).catch(() => undefined);
           await client.query(`DELETE FROM "tasks" WHERE "createdAt" >= $1`, [started]).catch(() => undefined);
+          await busAdapter.shutdown().catch(() => undefined);
         },
       };
     }

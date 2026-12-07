@@ -17,8 +17,10 @@ describe("DelayFlowNode", () => {
       expect(manifest.kind).toBe("core.flow.delay");
     });
 
-    it("declares value and timeoutMs inputs and the value output", () => {
+    it("declares value, timeoutMs and resume-mode inputs and the value output", () => {
       expect(manifest.inputs.map((port) => port.id).sort()).toEqual([
+        "resumeAt",
+        "resumeOn",
         "timeoutMs",
         "value",
       ]);

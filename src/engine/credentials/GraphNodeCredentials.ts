@@ -49,6 +49,8 @@ import type { GraphResolvedCredentials } from "../types";
 import { GraphExecutionError } from "../errors/GraphExecutionError";
 import type { GraphExecutionEngine } from "../execution/GraphExecutionEngine";
 
+export * from "./GraphNodeCredential";
+
 /**
  * The resolved credential payload handed to a node: a bare token/secret
  * string, a JSON-shaped record the node re-parses per its credential format,
@@ -71,8 +73,11 @@ export interface GraphCredentialRecord {
   enabled?: boolean;
   expiresAt?: Date | string | null;
   tenantId?: string;
+  /** Tenant relation as persisted by the Phase A `Credential` model. */
+  tenant?: string | { id?: string } | null;
   orgUnitId?: string;
   ownerPrincipalId?: string;
+  metadata?: Record<string, unknown>;
 }
 
 /** Port over the namespaced credential service the resolver needs. */
@@ -83,6 +88,11 @@ export interface GraphCredentialServicePort {
   ): Promise<GraphCredentialRecord>;
   markCredentialUsed?(
     credentialId: string,
+    ...args: any[]
+  ): Promise<unknown>;
+  assertNodeAllowed?(
+    credentialId: string,
+    nodeKind: string,
     ...args: any[]
   ): Promise<unknown>;
 }
@@ -97,11 +107,21 @@ export interface GraphSecretServicePort {
   ): Promise<unknown>;
 }
 
+/** Port over a hot-swappable provider registry owned by the host. */
+export interface GraphSecretServiceRegistryPort {
+  has(provider: string): boolean;
+  resolve(
+    provider: string
+  ): GraphSecretServicePort | Promise<GraphSecretServicePort>;
+}
+
 /** Host-supplied Phase A services the engine wires into the credential resolver. */
 export interface GraphNodeCredentialServices {
   credentialService: GraphCredentialServicePort;
   modelSecretService: GraphSecretServicePort;
   fsSecretService?: GraphSecretServicePort;
+  secretServices?: GraphSecretServiceRegistryPort;
+  defaultProvider?: string;
 }
 
 const MODEL_PROVIDER = "model";
@@ -120,12 +140,50 @@ function normalizeSecret(payload: unknown): GraphNodeCredentialSecret {
   return String(payload);
 }
 
+/**
+ * Extracts the id from a Phase A relation value, which may be stored as the
+ * bare id or as the referenced model after hydration.
+ */
+function relationIdOf(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed || undefined;
+  }
+  if (value && typeof value === "object" && "id" in value) {
+    const id = (value as { id?: unknown }).id;
+    return typeof id === "string" && id.length > 0 ? id : undefined;
+  }
+  return undefined;
+}
+
 /** Whether a credential's `expiresAt` timestamp has already passed. */
 function isExpired(expiresAt: Date | string | null | undefined): boolean {
   if (!expiresAt) return false;
   const value =
     expiresAt instanceof Date ? expiresAt.getTime() : Date.parse(expiresAt);
   return Number.isFinite(value) && value <= Date.now();
+}
+
+function allowedNodeKindsOf(
+  record: GraphCredentialRecord
+): string[] | undefined {
+  const allowed = record.metadata?.["allowedNodeKinds"];
+  if (!Array.isArray(allowed)) return undefined;
+  const kinds = allowed.filter(
+    (kind): kind is string => typeof kind === "string" && kind.length > 0
+  );
+  return kinds.length > 0 ? kinds : undefined;
+}
+
+function nodeKindOf(context?: Context): string | undefined {
+  if (!context) return undefined;
+  const carrier = context as {
+    manifest?: { kind?: unknown };
+    node?: { kind?: unknown };
+    kind?: unknown;
+  };
+  const kind = carrier.manifest?.kind ?? carrier.node?.kind ?? carrier.kind;
+  return typeof kind === "string" && kind.length > 0 ? kind : undefined;
 }
 
 /**
@@ -227,10 +285,21 @@ export class GraphNodeCredentialResolver {
       );
     }
 
-    const secretService = this.secretServiceFor(record.provider, nodeName);
+    await this.assertNodeAllowed(
+      record,
+      reference.credentialId,
+      nodeName,
+      context
+    );
+
+    const secretService = await this.secretServiceFor(
+      record.provider ?? this.services.defaultProvider ?? MODEL_PROVIDER,
+      nodeName
+    );
+    const tenantId = record.tenantId ?? relationIdOf(record.tenant);
     const payload = await secretService.retrieve(
       record.secretName,
-      {},
+      { tenantId },
       context
     );
 
@@ -241,6 +310,57 @@ export class GraphNodeCredentialResolver {
     return normalizeSecret(payload);
   }
 
+  private async assertNodeAllowed(
+    record: GraphCredentialRecord,
+    credentialId: string,
+    nodeName: string,
+    context?: Context
+  ): Promise<void> {
+    const allowed = allowedNodeKindsOf(record);
+    if (!allowed) return;
+
+    const nodeKind = nodeKindOf(context);
+    if (!nodeKind) {
+      throw new GraphExecutionError(
+        `${nodeName} node credential '${credentialId}' is restricted to specific node kinds, but the executing node kind could not be determined`,
+        "GRAPH_CREDENTIAL_TYPE_MISMATCH",
+        { credentialId, allowedNodeKinds: allowed }
+      );
+    }
+
+    const assertService = this.services.credentialService.assertNodeAllowed;
+    if (typeof assertService === "function") {
+      try {
+        await assertService.call(
+          this.services.credentialService,
+          credentialId,
+          nodeKind,
+          context
+        );
+      } catch (error) {
+        if (error instanceof GraphExecutionError) throw error;
+        throw new GraphExecutionError(
+          `${nodeName} node credential '${credentialId}' is not allowed for node kind '${nodeKind}'`,
+          "GRAPH_CREDENTIAL_TYPE_MISMATCH",
+          {
+            credentialId,
+            nodeKind,
+            allowedNodeKinds: allowed,
+            cause: error instanceof Error ? error.message : String(error),
+          }
+        );
+      }
+    }
+
+    if (!allowed.includes(nodeKind)) {
+      throw new GraphExecutionError(
+        `${nodeName} node credential '${credentialId}' is not allowed for node kind '${nodeKind}'`,
+        "GRAPH_CREDENTIAL_TYPE_MISMATCH",
+        { credentialId, nodeKind, allowedNodeKinds: allowed }
+      );
+    }
+  }
+
   /**
    * Picks the secret service backing the credential's provider.
    *
@@ -249,10 +369,13 @@ export class GraphNodeCredentialResolver {
    * @returns The secret service port for the provider.
    * @throws {GraphExecutionError} with code `GRAPH_CREDENTIAL_SERVICE_UNAVAILABLE` when the filesystem provider has no configured service, or `GRAPH_CREDENTIAL_PROVIDER_UNSUPPORTED` for any other provider.
    */
-  private secretServiceFor(
+  private async secretServiceFor(
     provider: string,
     nodeName: string
-  ): GraphSecretServicePort {
+  ): Promise<GraphSecretServicePort> {
+    if (this.services.secretServices?.has(provider)) {
+      return this.services.secretServices.resolve(provider);
+    }
     if (provider === MODEL_PROVIDER) {
       return this.services.modelSecretService;
     }

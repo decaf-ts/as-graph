@@ -313,24 +313,30 @@ The built-in kinds are declared one folder per node under
 
 | Group | Kinds |
 | --- | --- |
-| Triggers | `core.trigger.manual`, `core.trigger.webhook`, `core.trigger.schedule`, `core.trigger.event`, `core.trigger.form`, `core.trigger.chat`, `core.trigger.executeWorkflow`, `core.trigger.error`, `core.trigger.workflow`, `core.trigger.rabbitmq`, `core.trigger.redis`, `core.trigger.sse`, `core.trigger.postgres` |
-| Flow | `core.flow.if`, `core.flow.switch`, `core.flow.delay`, `core.flow.errorBoundary`, `core.flow.humanApproval`, `core.flow.log`, `core.flow.break`, `core.flow.executeSubWorkflow` |
+| Triggers | `core.trigger.manual`, `core.trigger.webhook`, `core.trigger.schedule`, `core.trigger.event`, `core.trigger.form`, `core.trigger.chat`, `core.trigger.executeWorkflow`, `core.trigger.error`, `core.trigger.workflow`, `core.trigger.rabbitmq`, `core.trigger.redis`, `core.trigger.sse`, `core.trigger.postgres`, `core.trigger.imap`, `core.trigger.rss`, `core.trigger.ical`, `core.trigger.file` |
+| Flow | `core.flow.if`, `core.flow.switch`, `core.flow.delay`, `core.flow.errorBoundary`, `core.flow.humanApproval`, `core.flow.log`, `core.flow.break`, `core.flow.stopAndError`, `core.flow.executeSubWorkflow` |
 | Data | `core.data.set`, `core.data.merge`, `core.data.filter`, `core.data.splitOut`, `core.data.dateTime`, `core.data.dataTable`, `core.data.limit`, `core.data.sort`, `core.data.renameKeys`, `core.data.aggregate`, `core.data.itemLists`, `core.data.compareDatasets`, `core.data.summarize`, `core.data.removeDuplicates` |
-| IO | `core.io.httpRequest`, `core.io.respondToWebhook`, `core.io.extractFromFile`, `core.io.readPDF`, `core.io.readWriteFile`, `core.io.googleSheets`, `core.io.airtable`, `core.io.spreadsheetFile`, `core.io.graphql`, `core.io.convertToFile`, `core.io.html`, `core.io.htmlExtract`, `core.io.markdown`, `core.io.xml`, `core.io.readBinaryFile`, `core.io.readBinaryFiles`, `core.io.writeBinaryFile`, `core.io.microsoftExcel`, `core.io.confluence`, `core.io.jira`, `core.io.googleDocs`, `core.io.microsoftSharePoint`, `core.io.googleCalendar` |
+| IO | `core.io.httpRequest`, `core.io.respondToWebhook`, `core.io.extractFromFile`, `core.io.readPDF`, `core.io.readWriteFile`, `core.io.googleSheets`, `core.io.airtable`, `core.io.spreadsheetFile`, `core.io.graphql`, `core.io.convertToFile`, `core.io.html`, `core.io.htmlExtract`, `core.io.markdown`, `core.io.xml`, `core.io.readBinaryFile`, `core.io.readBinaryFiles`, `core.io.writeBinaryFile`, `core.io.microsoftExcel`, `core.io.confluence`, `core.io.jira`, `core.io.googleDocs`, `core.io.microsoftSharePoint`, `core.io.googleCalendar`, `core.io.compression` |
 | Storage | `core.storage.postgres`, `core.storage.mySql`, `core.storage.microsoftSql`, `core.storage.redis`, `core.storage.rabbitmq`, `core.storage.s3`, `core.storage.awsS3`, `core.storage.googleCloudStorage`, `core.storage.azureStorage` |
-| DevOps | `core.devops.crypto`, `core.devops.jwt`, `core.devops.executeCommand`, `core.devops.ftp`, `core.devops.github`, `core.devops.gitlab` |
+| DevOps | `core.devops.crypto`, `core.devops.jwt`, `core.devops.executeCommand`, `core.devops.ftp`, `core.devops.github`, `core.devops.gitlab`, `core.devops.totp`, `core.devops.ssh`, `core.devops.git` |
 | Comms | `core.comms.slack`, `core.comms.telegram`, `core.comms.teams`, `core.comms.gmail`, `core.comms.emailSend`, `core.comms.discord`, `core.comms.whatsApp`, `core.comms.microsoftOutlook` |
-| Utility | `core.utility.code`, `core.utility.map`, `core.utility.log` |
-| Loops | `core.loop.foreach`, `core.loop.while`, `core.loop.until` |
-| Agent | `core.agent` (the agent node) and its `core.agent.*` family kinds: `core.agent.tool|toolSelector` (tools), `core.agent.hook|toolDeny|delegationHook` (hooks), `core.agent.skill|skillSelector` (skills), `core.agent.sandbox` (sandbox), `core.agent.scorer|scorerSelector` (scorers), `core.agent.memory|memorySelector` (memory), `core.agent.embedding|vectorStore|retriever|rerank|chunking` (RAG), `core.agent.chain.basic|qa|summarization` (RAG chains), `core.agent.inputProcessor|outputProcessor|guardrail|structuredOutputParser|informationExtractor|langchainCode` (processors), `core.agent.hitl` (human-in-the-loop), `core.agent.voice` (voice), `core.agent.trigger.mcp|slack|discord|telegram|teams` (triggers), `core.agent.response.slack|discord|telegram|teams` (channel responses). Every `core.agent[.*]` kind requires the mastra engine — the general (local) engine fails closed with `GRAPH_LOCAL_UNSUPPORTED_NODE_KIND` |
+| Utility | `core.utility.code`, `core.utility.map`, `core.utility.log`, `core.utility.debug` |
+| Loops | `core.loop.foreach`, `core.loop.while`, `core.loop.until`, `core.loop.batches` |
+| Agent | `core.agent` (the agent node) and its `core.agent.*` family kinds: `core.agent.tool|toolSelector` (tools), `core.agent.hook|toolDeny|delegationHook` (hooks), `core.agent.skill|skillSelector` (skills), `core.agent.sandbox` (sandbox), `core.agent.workspace` (workspace), `core.agent.knowledge` (knowledge bases), `core.agent.a2a` (agent-to-agent), `core.agent.scorer|scorerSelector` (scorers), `core.agent.memory|memorySelector` (memory), `core.agent.embedding|vectorStore|retriever|rerank|chunking` (RAG), `core.agent.chain.basic|qa|summarization` (RAG chains), `core.agent.inputProcessor|outputProcessor|guardrail|structuredOutputParser|informationExtractor|langchainCode` (processors), `core.agent.hitl` (human-in-the-loop), `core.agent.voice` (voice), `core.agent.trigger.mcp|slack|discord|telegram|teams` (triggers), `core.agent.response.slack|discord|telegram|teams` (channel responses). Every `core.agent[.*]` kind requires the mastra engine — the general (local) engine fails closed with `GRAPH_LOCAL_UNSUPPORTED_NODE_KIND`. The mastra-dependent `core.io.browser` node (browser automation) also requires the mastra engine |
 | Boundary | `graph-input-value-node` (`GraphNode<void, …>` — reusable value node whose single `value` output may feed multiple targets), `graph-output-value-node` (`GraphNode<…, void>` — terminal sink whose `value` input receives the workflow result; it has **no output port** — the engine captures workflow outputs from the `$workflow` boundary edges into it) |
 
 Storage, DevOps, Comms, and credential-bearing IO kinds resolve their credentials at execution time through the engine's ctx-bound
 `GraphNodeCredentialResolver` (`GraphExecutionEngine.nodeCredentials`), backed by the `@decaf-ts/integrations` credential and
 secret services. A node's `credentialRef` parameter holds a `{ credentialId, credentialType }` reference; the resolver loads the
 credential record, validates its type, enabled state and expiry, then retrieves the secret by `secretName` through the model-backed
-or filesystem-backed secret service. A missing/unconfigured resolver fails closed with `GRAPH_CREDENTIAL_SERVICE_UNAVAILABLE` and an
-unsupported provider with `GRAPH_CREDENTIAL_PROVIDER_UNSUPPORTED`; secrets are never stored in workflow documents. The
+or filesystem-backed secret service. The retrieve call forwards the credential's tenant scope (`tenantId`, or the related
+`tenant.id`) so tenant-scoped secrets resolve in the right namespace, and a credential's `allowedNodeKinds` allow-list is
+enforced against the executing node kind. Provider selection prefers a host-supplied secret-service registry, falls back to
+`model`/`filesystem`, and uses the configured `defaultProvider` when the record names none. Graph credentials are created through
+`GraphNodeCredentialService` (`usage: "user" | "infra"` selects Model/Filesystem by default, with per-type `providerOverrides`),
+and hosts wire the resolver by passing `GraphNodeCredentialServices` as the engine's `nodeCredentials`. A missing/unconfigured
+resolver fails closed with `GRAPH_CREDENTIAL_SERVICE_UNAVAILABLE` and an unsupported provider with
+`GRAPH_CREDENTIAL_PROVIDER_UNSUPPORTED`; secrets are never stored in workflow documents. The
 PostgreSQL, MySQL, and Microsoft SQL kinds require the matching TypeORM driver (`pg`, `mysql2`, `mssql`), all three declared as optional dependencies. The Comms, DevOps, and IO kinds delegate to the service classes in `@decaf-ts/integrations` where applicable (`comms/{slack,telegram,teams,gmail,email,discord,whatsapp,outlook}`, `devops/{github,gitlab}`, `core.devops.ftp` via `@decaf-ts/integrations/sftp`, `io/{google-sheets,airtable,graphql,confluence,jira,google-docs,microsoft-excel,microsoft-sharepoint}`, and `core.io.googleCalendar` via `@decaf-ts/integrations/calendar/google-calendar`); the Stage 5 stream triggers connect directly through their thin client libraries — `core.trigger.rabbitmq`/`core.storage.rabbitmq` over `amqplib`, `core.trigger.redis` over the `@decaf-ts/integrations/redis` adapter (same connection handling as `core.storage.redis`), `core.trigger.sse` over the `eventsource` client, and `core.trigger.postgres` over `pg` with the same TLS policy as `core.storage.postgres`. `core.devops.crypto` and `core.devops.jwt` use `@decaf-ts/crypto`, `core.devops.executeCommand` runs a local `child_process`, and `core.io.spreadsheetFile` is local parsing/writing with no network service.
 
 There is no structural `parallel` node kind: the graph itself parallelizes on multiple connections
@@ -1092,7 +1098,7 @@ The mastra engine reads its configuration from the accumulated
 | `MASTRA__PERSISTENCE__REPLAYS__ADAPTER` | `fs` | Storage adapter for the replay-snapshot layer (`ram` \| `fs` \| `host`). |
 | `MASTRA__PERSISTENCE__CACHE__ADAPTER` | `ram` | Storage adapter for the compiled-workflow cache layer. |
 | `MASTRA__PERSISTENCE__PINS__ADAPTER` | `fs` | Storage adapter for the pinned-values layer. |
-| `MASTRA__PERSISTENCE__FS__ROOT` | `var/as-graph-mastra` | Base directory for the filesystem adapter's persisted data (a per-adapter-alias sub-directory is created automatically). |
+| `MASTRA__PERSISTENCE__FS_ROOT` | `var/as-graph-mastra` | Base directory for the filesystem adapter's persisted data (a per-adapter-alias sub-directory is created automatically). |
 
 Host-operator workflow (gate C):
 
@@ -1281,7 +1287,8 @@ when the active backend is mastra and the workflow is mastra-owned, serving the
 owner-scoped agent run-metrics page envelope `{ data, current, total, count }`
 through the metrics gateway instead of local run rows,
 `GET /graph/runs/:runId/events` SSE,
-`DELETE /graph/runs/:runId`), and the read-only engine capability API (`GET /graph/engines`,
+`DELETE /graph/runs/:runId`, single-node `POST /graph/test-steps`, n8n-style
+`POST|DELETE /graph/runs/:runId/nodes/:nodeId/pin`), and the read-only engine capability API (`GET /graph/engines`,
 `GET /graph/engines/:engineId`, `GET /graph/engines/:engineId/workflows`,
 `GET /graph/engines/:engineId/workflows/:workflowId`).
 The engine provider is a Decaf `ClientBasedService`: the module constructs `new GraphExecutionEngine()`

@@ -20,6 +20,7 @@ import type { GraphRunQueue } from "../../../src/engine/runs/queue/GraphRunQueue
 import {
   BusGraphRunEventStore,
   InProcessGraphRunBus,
+  type GraphRunBus,
 } from "../../../src/engine/runs/bus/GraphRunBus";
 import { InlineGraphRunQueue } from "../../../src/engine/runs/queue/GraphRunQueue";
 import type { GraphRunLimits } from "../../../src/shared/graph/constants";
@@ -99,6 +100,13 @@ export interface DistributedPairOptions {
    * given queue, over the Dragonfly bus.
    */
   mode?: "distributed" | "inline";
+  /**
+   * Builds each process's cross-process bus. Default: the backwards-compatible
+   * `RedisGraphRunBus(url)` (integration pub/sub). Pass one returning an
+   * `IntegrationRedisGraphRunBus` to select `streams` (the benchmarked default)
+   * or an explicit `pubsub`.
+   */
+  makeBus?: (dragonfly: string) => GraphRunBus;
 }
 
 /** Builds the api + worker services on one queue backend. */
@@ -131,7 +139,7 @@ export async function distributedPair(
   }
   const make = async (role: "api" | "worker") => {
     const { engine } = await bootFixtureEngine();
-    const bus = new RedisGraphRunBus(dragonfly);
+    const bus = options.makeBus ? options.makeBus(dragonfly) : new RedisGraphRunBus(dragonfly);
     const service = new GraphRunService(
       engine,
       runStore,

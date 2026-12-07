@@ -230,6 +230,366 @@ describe("core.data.merge", () => {
       )
     ).rejects.toMatchObject({ graphCode: "GRAPH_MERGE_JOIN_FIELD_REQUIRED" });
   });
+
+  it("joins by key in mergeByKey mode across inner/left/right/outer", async () => {
+    const input = [
+      { id: 1, left: "a" },
+      { id: 2, left: "b" },
+    ];
+    const input2 = [
+      { id: 2, right: "x" },
+      { id: 3, right: "y" },
+    ];
+
+    const inner = await run(
+      MergeNode,
+      kind,
+      { mode: "mergeByKey", joinField: "id", joinMode: "inner" },
+      { input, input2 }
+    );
+    expect(inner.result).toEqual([{ id: 2, left: "b", right: "x" }]);
+
+    const left = await run(
+      MergeNode,
+      kind,
+      { mode: "mergeByKey", joinField: "id", joinMode: "left" },
+      { input, input2 }
+    );
+    expect(left.result).toEqual([
+      { id: 1, left: "a" },
+      { id: 2, left: "b", right: "x" },
+    ]);
+
+    const right = await run(
+      MergeNode,
+      kind,
+      { mode: "mergeByKey", joinField: "id", joinMode: "right" },
+      { input, input2 }
+    );
+    expect(right.result).toEqual([
+      { id: 2, left: "b", right: "x" },
+      { id: 3, right: "y" },
+    ]);
+
+    const outer = await run(
+      MergeNode,
+      kind,
+      { mode: "mergeByKey", joinField: "id", joinMode: "outer" },
+      { input, input2 }
+    );
+    expect(outer.result).toEqual([
+      { id: 1, left: "a" },
+      { id: 2, left: "b", right: "x" },
+      { id: 3, right: "y" },
+    ]);
+  });
+
+  it("requires a join field in mergeByKey mode", async () => {
+    await expect(
+      run(
+        MergeNode,
+        kind,
+        { mode: "mergeByKey" },
+        { input: [{ id: 1 }], input2: [{ id: 1 }] }
+      )
+    ).rejects.toMatchObject({ graphCode: "GRAPH_MERGE_JOIN_FIELD_REQUIRED" });
+  });
+
+  it("merges records by index in mergeByIndex mode", async () => {
+    const result = await run(
+      MergeNode,
+      kind,
+      { mode: "mergeByIndex", joinMode: "inner" },
+      { input: [{ a: 1 }, { a: 2 }], input2: [{ b: 1 }, { b: 2 }] }
+    );
+    expect(result.result).toEqual([
+      { a: 1, b: 1 },
+      { a: 2, b: 2 },
+    ]);
+  });
+
+  it("honours joinMode for unequal lengths in mergeByIndex", async () => {
+    const shortLeft = [{ a: 1 }];
+    const longRight = [{ b: 1 }, { b: 2 }];
+
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "mergeByIndex", joinMode: "inner" },
+          { input: shortLeft, input2: longRight }
+        )
+      ).result
+    ).toEqual([{ a: 1, b: 1 }]);
+
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "mergeByIndex", joinMode: "left" },
+          { input: shortLeft, input2: longRight }
+        )
+      ).result
+    ).toEqual([{ a: 1, b: 1 }]);
+
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "mergeByIndex", joinMode: "right" },
+          { input: shortLeft, input2: longRight }
+        )
+      ).result
+    ).toEqual([{ a: 1, b: 1 }, { b: 2 }]);
+
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "mergeByIndex", joinMode: "outer" },
+          { input: shortLeft, input2: longRight }
+        )
+      ).result
+    ).toEqual([{ a: 1, b: 1 }, { b: 2 }]);
+
+    const longLeft = [{ a: 1 }, { a: 2 }];
+    const shortRight = [{ b: 1 }];
+
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "mergeByIndex", joinMode: "left" },
+          { input: longLeft, input2: shortRight }
+        )
+      ).result
+    ).toEqual([{ a: 1, b: 1 }, { a: 2 }]);
+
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "mergeByIndex", joinMode: "right" },
+          { input: longLeft, input2: shortRight }
+        )
+      ).result
+    ).toEqual([{ a: 1, b: 1 }]);
+
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "mergeByIndex", joinMode: "outer" },
+          { input: longLeft, input2: shortRight }
+        )
+      ).result
+    ).toEqual([{ a: 1, b: 1 }, { a: 2 }]);
+  });
+
+  it("applies clashHandling to record pairs in combine, mergeByIndex and multiplex", async () => {
+    const left = [{ id: 1, side: "left" }];
+    const right = [{ id: 1, side: "right" }];
+
+    for (const mode of ["combine", "mergeByIndex", "multiplex"] as const) {
+      const keepFirst = await run(
+        MergeNode,
+        kind,
+        { mode, clashHandling: "keepFirst" },
+        { input: left, input2: right }
+      );
+      expect(keepFirst.result).toEqual([{ id: 1, side: "left" }]);
+
+      const keepLast = await run(
+        MergeNode,
+        kind,
+        { mode, clashHandling: "keepLast" },
+        { input: left, input2: right }
+      );
+      expect(keepLast.result).toEqual([{ id: 1, side: "right" }]);
+    }
+  });
+
+  it("wraps non-record pairs as [left, right] tuples", async () => {
+    const combine = await run(
+      MergeNode,
+      kind,
+      { mode: "combine", combineBy: "position" },
+      { input: [1, "a"], input2: [2, "b"] }
+    );
+    expect(combine.result).toEqual([
+      [1, 2],
+      ["a", "b"],
+    ]);
+
+    const mergeByIndex = await run(
+      MergeNode,
+      kind,
+      { mode: "mergeByIndex" },
+      { input: [1], input2: [2] }
+    );
+    expect(mergeByIndex.result).toEqual([[1, 2]]);
+
+    const multiplex = await run(
+      MergeNode,
+      kind,
+      { mode: "multiplex" },
+      { input: [1], input2: [2] }
+    );
+    expect(multiplex.result).toEqual([[1, 2]]);
+  });
+
+  it("produces a left-major cartesian product in multiplex mode", async () => {
+    const result = await run(
+      MergeNode,
+      kind,
+      { mode: "multiplex" },
+      { input: [{ a: 1 }, { a: 2 }], input2: [{ b: 1 }, { b: 2 }] }
+    );
+    expect(result.result).toEqual([
+      { a: 1, b: 1 },
+      { a: 1, b: 2 },
+      { a: 2, b: 1 },
+      { a: 2, b: 2 },
+    ]);
+  });
+
+  it("treats combine + combineBy:'all' as multiplex", async () => {
+    const input = [{ a: 1 }, { a: 2 }];
+    const input2 = [{ b: 1 }, { b: 2 }];
+
+    const combineAll = await run(
+      MergeNode,
+      kind,
+      { mode: "combine", combineBy: "all" },
+      { input, input2 }
+    );
+    const multiplex = await run(
+      MergeNode,
+      kind,
+      { mode: "multiplex" },
+      { input, input2 }
+    );
+
+    expect(combineAll.result).toEqual(multiplex.result);
+    expect(combineAll.result).toEqual([
+      { a: 1, b: 1 },
+      { a: 1, b: 2 },
+      { a: 2, b: 1 },
+      { a: 2, b: 2 },
+    ]);
+  });
+
+  it("selects a branch from joinMode in chooseBranch mode", async () => {
+    const input = [1, 2];
+    const input2 = [3];
+
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "chooseBranch", joinMode: "left" },
+          { input, input2 }
+        )
+      ).result
+    ).toEqual([1, 2]);
+
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "chooseBranch", joinMode: "right" },
+          { input, input2 }
+        )
+      ).result
+    ).toEqual([3]);
+
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "chooseBranch", joinMode: "inner" },
+          { input, input2 }
+        )
+      ).result
+    ).toEqual([{}]);
+
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "chooseBranch", joinMode: "outer" },
+          { input, input2 }
+        )
+      ).result
+    ).toEqual([1, 2, 3]);
+  });
+
+  it("treats nil inputs as empty arrays for every mode", async () => {
+    for (const parameters of [
+      { mode: "append" },
+      { mode: "combine", combineBy: "position" },
+      { mode: "combine", combineBy: "fields", joinField: "id" },
+      { mode: "mergeByKey", joinField: "id" },
+      { mode: "mergeByIndex" },
+      { mode: "multiplex" },
+    ]) {
+      expect(await run(MergeNode, kind, parameters, {})).toEqual({
+        result: [],
+      });
+    }
+
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "chooseBranch", joinMode: "left" },
+          {}
+        )
+      ).result
+    ).toEqual([]);
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "chooseBranch", joinMode: "right" },
+          {}
+        )
+      ).result
+    ).toEqual([]);
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "chooseBranch", joinMode: "outer" },
+          {}
+        )
+      ).result
+    ).toEqual([]);
+    expect(
+      (
+        await run(
+          MergeNode,
+          kind,
+          { mode: "chooseBranch", joinMode: "inner" },
+          {}
+        )
+      ).result
+    ).toEqual([{}]);
+  });
 });
 
 describe("core.data.filter", () => {

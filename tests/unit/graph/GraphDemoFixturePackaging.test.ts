@@ -15,6 +15,11 @@
 import { describe, it, expect } from "@jest/globals";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  mastraKindFixtures,
+  mastraCompositeFixtures,
+  chatAgentFixture,
+} from "../../../src/workflows/mastra";
 
 const PACKAGE_ROOT = join(__dirname, "..", "..", "..");
 
@@ -45,8 +50,25 @@ const MASTRA_REGISTRY_MODULES = [
   "kind-fixtures",
 ] as const;
 
-/** Expected shipped fixture counts (SAA-1545 §5). */
-const EXPECTED_FIXTURE_COUNTS = { basic: 14, mastra: 49 } as const;
+/**
+ * Source-derived shipped counts. `mastraKindFixtures` holds one fixture per
+ * Mastra-owned kind (the 42 `core.agent*` kinds plus `core.io.browser`), the
+ * chat demo adds 1, and `mastraCompositeFixtures` adds the focused composites.
+ * Deriving these from `src/` keeps the guard honest across rebuilds instead of
+ * re-pinning a `lib/` snapshot that silently goes stale.
+ */
+const SOURCE_MASTRA_KIND_COUNT = mastraKindFixtures.length;
+const SOURCE_MASTRA_COMPOSITE_COUNT = mastraCompositeFixtures.length;
+const SOURCE_MASTRA_CHAT_DEMO_COUNT = chatAgentFixture ? 1 : 0;
+const SOURCE_MASTRA_AGENT_KIND_COUNT = mastraKindFixtures.filter(
+  (fixture) => fixture.targetKinds?.[0]?.startsWith("core.agent") ?? false
+).length;
+const SOURCE_MASTRA_BROWSER_KIND_COUNT = mastraKindFixtures.filter(
+  (fixture) => fixture.targetKinds?.[0] === "core.io.browser"
+).length;
+
+/** Expected shipped fixture counts (SAA-1545 §5): basic 14, mastra 53. */
+const EXPECTED_FIXTURE_COUNTS = { basic: 14, mastra: 53 } as const;
 
 /** Compiled registry entrypoints (one per module format) + fixture modules. */
 const REGISTRY_OUTPUTS: readonly string[] = [
@@ -171,12 +193,35 @@ describe("demo fixture registry packaging (SAA-1358 D4)", () => {
       join(PACKAGE_ROOT, "lib/cjs/workflows/mastra/composites.cjs"),
       "utf8"
     );
-    // One focused per-kind fixture per MASTRA_NODE_CLASSES_BY_KIND entry (39),
-    // the chat demo (1), and the focused composites (9) = 49.
-    expect(countOccurrences(kindFixtures, 'kind: "core.agent')).toBe(39);
-    expect(countOccurrences(composites, "composite({")).toBe(9);
+    const shippedAgentFixtures = countOccurrences(
+      kindFixtures,
+      'kind: "core.agent'
+    );
+    const shippedBrowserFixtures = countOccurrences(
+      kindFixtures,
+      'kind: "core.io.browser"'
+    );
+    const shippedComposites = countOccurrences(composites, "composite({");
+
+    // The compiled lib must match the source registry: one per-kind fixture
+    // (42 core.agent* + 1 core.io.browser), the chat demo (1), and the focused
+    // composites (9) = 53. Counts are derived from `src/`, not re-pinned.
+    expect(shippedAgentFixtures).toBe(SOURCE_MASTRA_AGENT_KIND_COUNT);
+    expect(shippedBrowserFixtures).toBe(SOURCE_MASTRA_BROWSER_KIND_COUNT);
+    expect(shippedComposites).toBe(SOURCE_MASTRA_COMPOSITE_COUNT);
+    expect(shippedAgentFixtures + shippedBrowserFixtures).toBe(
+      SOURCE_MASTRA_KIND_COUNT
+    );
     expect(
-      countOccurrences(kindFixtures, 'kind: "core.agent') + 1 + 9
+      SOURCE_MASTRA_KIND_COUNT +
+        SOURCE_MASTRA_CHAT_DEMO_COUNT +
+        SOURCE_MASTRA_COMPOSITE_COUNT
+    ).toBe(EXPECTED_FIXTURE_COUNTS.mastra);
+    expect(
+      shippedAgentFixtures +
+        shippedBrowserFixtures +
+        SOURCE_MASTRA_CHAT_DEMO_COUNT +
+        shippedComposites
     ).toBe(EXPECTED_FIXTURE_COUNTS.mastra);
   });
 });

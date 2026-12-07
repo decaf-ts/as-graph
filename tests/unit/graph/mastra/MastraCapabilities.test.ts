@@ -110,6 +110,14 @@ describe("Mastra workflow-management capabilities (SAA-346)", () => {
     }
   });
 
+  it("declares stepPerNode and pinning SUPPORTED (SAA-2613, SAA-2616 P1-03)", () => {
+    expect(mastraCapabilityOf("stepPerNode")?.verdict).toBe("SUPPORTED");
+    // P1-03 wires the shared decaf GraphPinningService over the routed pins
+    // persistence layer, so pinning is no longer a host-only value store.
+    expect(mastraCapabilityOf("pinning")?.verdict).toBe("SUPPORTED");
+    expect(mastraCapabilityOf("pinning")?.detail).toContain("GraphPinningService");
+  });
+
   it("projects the backend capabilities as exactly resolveMastraCapabilities()", async () => {
     const backend = new MastraGraphExecutionBackend();
     await backend.initialize({ mastra: {} });

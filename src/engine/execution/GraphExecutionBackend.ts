@@ -329,6 +329,22 @@ export interface GraphExecutionBackend<
   /** Cancels a run, when the backend supports it. */
   cancel?(runId: GraphRunId, reason?: string): boolean | Promise<boolean>;
   /**
+   * Cooperative wait used by the `core.flow.delay` Wait node when
+   * `resumeOn: "webhook"` (SAA-2849 / P4-01). The returned promise resolves with
+   * the untrusted `resumeData` supplied through
+   * {@link GraphExecutionBackend.resume} for the same `runId`/`step`, rejects
+   * with `GRAPH_WAIT_RESUME_TIMEOUT` when `timeoutMs` elapses first, and rejects
+   * with `GRAPH_DELAY_ABORTED` when `signal` aborts. A backend that cannot wait
+   * omits this method; the node then fails closed with
+   * `GRAPH_WAIT_RESUME_UNSUPPORTED`.
+   */
+  waitForResume?(
+    runId: GraphRunId,
+    step: string,
+    timeoutMs?: number,
+    signal?: AbortSignal
+  ): Promise<unknown>;
+  /**
    * Resumes a suspended run, when the backend supports suspend/resume (SAA-196
    * extension point). Returns the C18 audit record. A backend that cannot resume
    * omits this method; the facade fails closed rather than silently no-op.

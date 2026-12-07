@@ -254,25 +254,48 @@ function agentOutputOf(result: unknown): Record<string, unknown> {
 }
 
 /**
+ * A wired memory resolved for one agent run: the live mastra memory plus the
+ * effective config that produced it — the inline wiring config with a persisted
+ * `memoryConfigId` row merged underneath it (inline fields win). Host-supplied
+ * memories (map/factory) carry the inline config unchanged.
+ */
+interface ResolvedWiredMemory {
+  /** The live mastra memory. */
+  memory: unknown;
+  /** The effective config that produced {@link memory}. */
+  config: MastraMemoryConfig;
+  /** The id of the wiring node that contributed this memory. */
+  nodeId: string;
+}
+
+/**
  * Resolves the live mastra memories for the wired `memory` zone (SAA-836 M2).
  * Per wiring entry, resolution order: the host memory map (by wiring node id,
  * config id, then provider), the host factory, then the built-in mastra-native
  * wrap. Fails closed with {@link GRAPH_MASTRA_MEMORY_UNAVAILABLE} when nothing
  * resolves — a wired memory provider must never silently vanish.
  *
+ * Each entry carries the effective config that produced its live memory: for
+ * the built-in wrap that is the persisted config merged under the inline one,
+ * so the stored `threadId`/`resourceId` of a `memoryConfigId`-only node reach
+ * the invocation's thread binding instead of being dropped.
+ *
  * @param options - The factory options (memory map and/or factory).
  * @param wiring - The memory provider nodes wired to the agent.
- * @returns The resolved live memories, in wiring order.
+ * @returns The resolved live memories with their effective configs, in wiring order.
  * @throws {GraphExecutionError} when an entry resolves to nothing.
  */
 async function resolveWiredMemories(
   options: MastraAgentFactoryOptions,
   wiring: readonly MastraAgentMemoryWiring[]
-): Promise<unknown[]> {
-  const resolved: unknown[] = [];
+): Promise<ResolvedWiredMemory[]> {
+  const resolved: ResolvedWiredMemory[] = [];
   for (const entry of wiring) {
     const keys = [entry.node.id, entry.config.id, entry.config.provider];
     let memory: unknown;
+    // Host-supplied memories are used as-is; the effective config is the
+    // inline wiring config (no persisted row is resolved for them).
+    let config: MastraMemoryConfig = entry.config;
     if (options.memories) {
       for (const key of keys) {
         if (key && options.memories[key] !== undefined) {
@@ -285,26 +308,36 @@ async function resolveWiredMemories(
       memory = await options.createMemory(entry.config, entry.node);
     }
     if (memory === undefined || memory === null) {
-      memory = (
-        await resolveMastraMemory(entry.config, {
-          ...(options.memoryStorageBindings
-            ? { storageBindings: options.memoryStorageBindings }
+      const live = await resolveMastraMemory(entry.config, {
+        ...(options.memoryStorageBindings
+          ? { storageBindings: options.memoryStorageBindings }
+          : {}),
+        ...(options.memoryVectorStore
+          ? { vector: options.memoryVectorStore }
+          : {}),
+        // The memory's own `embedding` zone wins over the host embedder.
+        ...(entry.embedding
+          ? {
+              embedder: (options.resolveMemoryEmbedder
+                ? await options.resolveMemoryEmbedder(entry.embedding)
+                : `${entry.embedding.provider}/${entry.embedding.modelId}`) as MastraMemoryEmbedder,
+            }
+          : options.memoryEmbedder !== undefined
+            ? { embedder: options.memoryEmbedder }
             : {}),
-          ...(options.memoryVectorStore
-            ? { vector: options.memoryVectorStore }
-            : {}),
-          // The memory's own `embedding` zone wins over the host embedder.
-          ...(entry.embedding
-            ? {
-                embedder: (options.resolveMemoryEmbedder
-                  ? await options.resolveMemoryEmbedder(entry.embedding)
-                  : `${entry.embedding.provider}/${entry.embedding.modelId}`) as MastraMemoryEmbedder,
-              }
-            : options.memoryEmbedder !== undefined
-              ? { embedder: options.memoryEmbedder }
-              : {}),
-        })
-      ).memory;
+      });
+      memory = live.memory;
+      // The descriptor reflects the effective (stored + inline) config, so a
+      // `memoryConfigId`-only node inherits its stored thread/resource here.
+      config = {
+        ...entry.config,
+        ...(live.descriptor.threadId !== undefined
+          ? { threadId: live.descriptor.threadId }
+          : {}),
+        ...(live.descriptor.resourceId !== undefined
+          ? { resourceId: live.descriptor.resourceId }
+          : {}),
+      };
     }
     if (memory === undefined || memory === null) {
       throw new GraphExecutionError(
@@ -313,24 +346,27 @@ async function resolveWiredMemories(
         { nodeId: entry.node.id, provider: entry.config.provider }
       );
     }
-    resolved.push(memory);
+    resolved.push({ memory, config, nodeId: entry.node.id });
   }
   return resolved;
 }
 
 /**
  * Builds mastra's per-run `memory` generate option (SAA-836 M2) from the
- * wiring: the first wired config with a `threadId` binds the invocation to
- * that thread (and resource id, when configured). Fails closed when the wired
- * memory declares no thread — mastra's `AgentMemoryOption` requires one, and a
- * thread-less memory binding would fabricate conversation semantics.
+ * resolved wired memories: the first entry whose effective config carries a
+ * `threadId` binds the invocation to that thread (and resource id, when
+ * configured). The effective config includes a persisted `memoryConfigId`'s
+ * stored thread, so a reference-only node binds to the stored conversation.
+ * Fails closed when no wired memory declares a thread — mastra's
+ * `AgentMemoryOption` requires one, and a thread-less memory binding would
+ * fabricate conversation semantics.
  *
- * @param wiring - The memory provider nodes wired to the agent.
+ * @param wiring - The resolved wired memories (live memory plus effective config).
  * @returns The generate `memory` option.
  * @throws {GraphExecutionError} when no wired memory configures a thread id.
  */
 function memoryGenerateOptionOf(
-  wiring: readonly MastraAgentMemoryWiring[]
+  wiring: readonly ResolvedWiredMemory[]
 ): { thread: string; resource?: string } {
   for (const entry of wiring) {
     if (typeof entry.config.threadId === "string" && entry.config.threadId) {
@@ -340,9 +376,9 @@ function memoryGenerateOptionOf(
     }
   }
   throw new GraphExecutionError(
-    `Memory provider node '${wiring[0]?.node.id ?? ""}' wired to the agent declares no threadId, so the invocation cannot bind to a conversation thread`,
+    `Memory provider node '${wiring[0]?.nodeId ?? ""}' wired to the agent declares no threadId, so the invocation cannot bind to a conversation thread`,
     GRAPH_MASTRA_MEMORY_UNAVAILABLE,
-    { nodeId: wiring[0]?.node.id ?? "" }
+    { nodeId: wiring[0]?.nodeId ?? "" }
   );
 }
 
@@ -366,7 +402,11 @@ async function withSubAgentMemories(
       ...entry,
       wiring: await withSubAgentMemories(options, entry.wiring),
       ...(entry.memoryWiring.length
-        ? { memories: await resolveWiredMemories(options, entry.memoryWiring) }
+        ? {
+            memories: (
+              await resolveWiredMemories(options, entry.memoryWiring)
+            ).map((resolved) => resolved.memory),
+          }
         : {}),
     });
   }
@@ -414,7 +454,7 @@ async function resolveAgent(
   node: GraphNodeInstance,
   memories?: readonly unknown[],
   zones?: MastraAgentZoneWiring
-): Promise<unknown> {
+): Promise<{ agent: unknown; owned: boolean }> {
   const agents = options.agents;
   if (agents) {
     const keys = [
@@ -424,13 +464,36 @@ async function resolveAgent(
       node.kind,
     ];
     for (const key of keys) {
-      if (key && agents[key] !== undefined) return agents[key];
+      if (key && agents[key] !== undefined) {
+        return { agent: agents[key], owned: false };
+      }
     }
   }
   if (options.createAgent) {
-    return options.createAgent(adapter, node, memories, zones);
+    return {
+      agent: await options.createAgent(adapter, node, memories, zones),
+      owned: true,
+    };
   }
-  return undefined;
+  return { agent: undefined, owned: false };
+}
+
+/**
+ * Releases a factory-built agent's per-run resources (SAA-2675 F6 / R1).
+ *
+ * The default `createMastraGraphAgentFactory` attaches a non-enumerable
+ * `dispose()` that tears down every workspace and sandbox it resolved for the
+ * agent (including sub-agents). Only agents this runtime built itself are
+ * disposed here; a named/host-owned agent is reused across runs and is never
+ * torn down by the step.
+ *
+ * @param agent - The live agent to dispose, when it exposes a `dispose()`.
+ */
+async function disposeOwnedAgent(agent: unknown): Promise<void> {
+  const dispose = (agent as { dispose?: unknown }).dispose;
+  if (typeof dispose === "function") {
+    await (dispose as () => unknown).call(agent);
+  }
 }
 
 /**
@@ -466,11 +529,11 @@ export function createMastraAgentRuntimeFromConfig(
         memories && memories.length
           ? await resolveWiredMemories(options, memories)
           : undefined;
-      const agent = await resolveAgent(
+      const { agent, owned } = await resolveAgent(
         options,
         adapter,
         node,
-        wiredMemories,
+        wiredMemories?.map((resolved) => resolved.memory),
         zones ? await withSubAgentMemories(options, zones) : zones
       );
       if (agent === undefined || agent === null) {
@@ -486,6 +549,17 @@ export function createMastraAgentRuntimeFromConfig(
       }
       const generate = (agent as { generate?: unknown }).generate;
       if (typeof generate !== "function") {
+        // SAA-2675 R1-A: this fail-closed throw happens after `resolveAgent`
+        // claimed ownership of a factory-built agent, so release it before
+        // throwing. Best-effort: the original fail-closed error must win, so a
+        // cleanup failure is swallowed rather than masking it.
+        if (owned) {
+          try {
+            await disposeOwnedAgent(agent);
+          } catch {
+            // Preserve the original "no generate method" error.
+          }
+        }
         throw new GraphExecutionError(
           `Resolved mastra agent for node '${node.id}' exposes no generate method`,
           GRAPH_MASTRA_AGENT_UNAVAILABLE,
@@ -514,8 +588,8 @@ export function createMastraAgentRuntimeFromConfig(
       // SAA-836 M2: bind the invocation to the wired memory's conversation
       // thread (mastra's per-run `memory` option) so conversation history,
       // semantic recall, and working memory apply to the generate call.
-      if (memories && memories.length) {
-        generateOptions.memory = memoryGenerateOptionOf(memories);
+      if (wiredMemories && wiredMemories.length) {
+        generateOptions.memory = memoryGenerateOptionOf(wiredMemories);
       }
       // SAA-836 S1: apply the node's resolved structured-output definition as
       // mastra's per-run `structuredOutput` option — the decaf-model-derived
@@ -534,12 +608,41 @@ export function createMastraAgentRuntimeFromConfig(
             : {}),
         };
       }
-      const result = await (
-        generate as (
-          prompt: string,
-          options?: typeof generateOptions
-        ) => unknown
-      ).call(agent, prompt, Object.keys(generateOptions).length ? generateOptions : undefined);
+      // SAA-2675 F6 / R1: a factory-built agent owns the per-run workspaces and
+      // sandboxes it resolved. Dispose it exactly once after the invocation so
+      // filesystem handles and spawned sandbox processes never accumulate. A
+      // generate failure is preserved over a dispose failure; when generate
+      // succeeds, a dispose failure is surfaced.
+      let result: unknown;
+      let generateFailed = false;
+      let generateError: unknown;
+      try {
+        result = await (
+          generate as (
+            prompt: string,
+            options?: typeof generateOptions
+          ) => unknown
+        ).call(agent, prompt, Object.keys(generateOptions).length ? generateOptions : undefined);
+      } catch (error) {
+        generateFailed = true;
+        generateError = error;
+      }
+      let disposeFailed = false;
+      let disposeError: unknown;
+      if (owned) {
+        try {
+          await disposeOwnedAgent(agent);
+        } catch (error) {
+          disposeFailed = true;
+          disposeError = error;
+        }
+      }
+      if (generateFailed) {
+        throw generateError;
+      }
+      if (disposeFailed) {
+        throw disposeError;
+      }
       return agentOutputOf(result);
     },
   };

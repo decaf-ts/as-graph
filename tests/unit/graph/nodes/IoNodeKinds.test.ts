@@ -31,6 +31,7 @@ import type { GraphNodeClass } from "../../../../src/node/base";
 import type { GraphExecutionValues } from "../../../../src/engine/types";
 import type { GraphExecutionEngine } from "../../../../src/engine/execution/GraphExecutionEngine";
 import { GraphWebhookResponseRegistry } from "../../../../src/engine/execution/GraphWebhookResponseRegistry";
+import { egressFetchOnce, isWebError } from "@decaf-ts/integrations/web";
 import { executeNode, nodeExecutionRequest } from "../engine-fixtures";
 import { buildNodeContext } from "./node-test-utils";
 
@@ -55,10 +56,16 @@ const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0
 
 describe("core.io.httpRequest", () => {
   const kind = "core.io.httpRequest";
+  const EGRESS_ENV = "DECAF_EGRESS_ALLOW_PRIVATE_HOSTS";
   let server: Server;
   let baseUrl: string;
+  let originalEgressEnv: string | undefined;
 
   beforeAll(async () => {
+    // The local test server is loopback; stand in for the operator switch that
+    // permits private egress for a host-provided endpoint (never workflow input).
+    originalEgressEnv = process.env[EGRESS_ENV];
+    process.env[EGRESS_ENV] = "1";
     server = createServer((request, response) => {
       const url = new URL(request.url ?? "/", "http://localhost");
       if (url.pathname === "/json") {
@@ -150,6 +157,8 @@ describe("core.io.httpRequest", () => {
 
   afterAll(async () => {
     await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    if (originalEgressEnv === undefined) delete process.env[EGRESS_ENV];
+    else process.env[EGRESS_ENV] = originalEgressEnv;
   });
 
   it("performs a GET and parses the JSON response", async () => {
@@ -325,6 +334,91 @@ describe("core.io.httpRequest", () => {
         {}
       )
     ).rejects.toMatchObject({ graphCode: "GRAPH_HTTP_RESPONSE_TOO_LARGE" });
+  });
+});
+
+describe("core.io.httpRequest egress guard (SAA-2972 F-2)", () => {
+  const kind = "core.io.httpRequest";
+  const EGRESS_ENV = "DECAF_EGRESS_ALLOW_PRIVATE_HOSTS";
+  let originalEgressEnv: string | undefined;
+  let server: Server;
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    originalEgressEnv = process.env[EGRESS_ENV];
+    delete process.env[EGRESS_ENV];
+    server = createServer((request, response) => {
+      const url = new URL(request.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/ok") {
+        response.writeHead(200, { "content-type": "text/plain" });
+        response.end("ok");
+        return;
+      }
+      if (url.pathname === "/redir-private") {
+        response.writeHead(302, {
+          location: "http://169.254.169.254/latest/meta-data/",
+        });
+        response.end();
+        return;
+      }
+      response.writeHead(404);
+      response.end();
+    });
+    await new Promise<void>((resolveListen) =>
+      server.listen(0, "127.0.0.1", resolveListen)
+    );
+    const address = server.address() as AddressInfo;
+    baseUrl = `http://127.0.0.1:${address.port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    if (originalEgressEnv === undefined) delete process.env[EGRESS_ENV];
+    else process.env[EGRESS_ENV] = originalEgressEnv;
+  });
+
+  it("blocks literal metadata/loopback/private destinations", async () => {
+    for (const url of [
+      "http://169.254.169.254/latest/meta-data/",
+      "http://127.0.0.1:9000/",
+      "http://[::1]/",
+      "http://10.0.0.1/",
+    ]) {
+      await expect(
+        run(HttpRequestNode, kind, { url }, {})
+      ).rejects.toMatchObject({ graphCode: "GRAPH_HTTP_REQUEST_FAILED" });
+    }
+  });
+
+  it("ignores a tenant-supplied allowPrivateHosts parameter", async () => {
+    await expect(
+      run(
+        HttpRequestNode,
+        kind,
+        { url: "http://127.0.0.1:9000/", allowPrivateHosts: true },
+        {}
+      )
+    ).rejects.toMatchObject({ graphCode: "GRAPH_HTTP_REQUEST_FAILED" });
+  });
+
+  it("re-validates each redirect hop and blocks a metadata pivot", async () => {
+    // `egressFetchOnce` is the exact per-hop function the node calls; the
+    // initial loopback hop is allowlisted, the metadata redirect is rejected.
+    const policy = { allowPrivateHosts: false, allowlist: ["127.0.0.1"] };
+    const first = await egressFetchOnce(
+      `${baseUrl}/redir-private`,
+      {},
+      policy
+    );
+    expect(first.response.status).toBe(302);
+    const location = first.response.headers.get("location") as string;
+    try {
+      await egressFetchOnce(location, {}, policy);
+      throw new Error("expected the metadata redirect hop to be blocked");
+    } catch (error: unknown) {
+      expect(isWebError(error)).toBe(true);
+      expect((error as { webCode?: string }).webCode).toBe("WEB_BLOCKED_URL");
+    }
   });
 });
 

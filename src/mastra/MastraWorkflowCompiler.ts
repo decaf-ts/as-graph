@@ -22,6 +22,8 @@ import type { GraphNodeInstance } from "../shared/graph/document/GraphNodeInstan
 import type { GraphEdgeInstance } from "../shared/graph/document/GraphEdgeInstance";
 import type { Condition, SwitchNodeMetadata } from "../shared/graph";
 import { GraphExecutionError } from "../engine/errors/GraphExecutionError";
+import { GraphInputError } from "../engine/errors/GraphInputError";
+import { GraphLoopLimitError } from "../engine/errors/GraphLoopLimitError";
 import type { GraphExecutionPlan } from "../engine/planning/GraphExecutionPlan";
 import { GraphDependencyTopology } from "../engine/planning/GraphDependencyTopology";
 import { graphRunDocumentFingerprint } from "../engine/runs/GraphRunFingerprint";
@@ -50,12 +52,26 @@ export const GRAPH_MASTRA_IF_KIND = "core.flow.if";
 export const GRAPH_MASTRA_SWITCH_KIND = "core.flow.switch";
 /** Document kind translated into a `foreach` loop. */
 export const GRAPH_MASTRA_FOREACH_KIND = "core.loop.foreach";
+/** Document kind translated into a split-in-batches loop with a terminal `done` branch. */
+export const GRAPH_MASTRA_BATCHES_KIND = "core.loop.batches";
 /** Document kind translated into a `do-while` loop. */
 export const GRAPH_MASTRA_WHILE_KIND = "core.loop.while";
 /** Document kind translated into a `do-until` loop. */
 export const GRAPH_MASTRA_UNTIL_KIND = "core.loop.until";
 /** Document kind translated into a Mastra approval step. */
 export const GRAPH_MASTRA_HUMAN_APPROVAL_KIND = "core.flow.humanApproval";
+/** Document kind whose `resumeOn: "webhook"` mode is translated into a suspendable wait step. */
+export const GRAPH_MASTRA_WAIT_KIND = "core.flow.delay";
+/** Document kind translated into a Mastra break step. */
+export const GRAPH_MASTRA_BREAK_KIND = "core.flow.break";
+/**
+ * Step-output marker a translated `core.flow.break` step writes when it ends its
+ * enclosing loop. The loop executor inspects each body result for this marker
+ * and stops iterating, so a break never relies on throwing through a native
+ * `foreach`. The break step bails out of the rest of its body workflow with the
+ * marker as the carried value, so downstream body steps are skipped too.
+ */
+export const GRAPH_MASTRA_BREAK_SENTINEL = "__decafBreakSignal";
 
 interface MastraWorkflowBuilderLike {
   then(step: unknown): MastraWorkflowBuilderLike;
@@ -75,6 +91,20 @@ interface MastraRoutingArgs {
   runId?: string;
   getInitData?: () => unknown;
   getStepResult?: (step: string) => unknown;
+  bail?: (result: unknown) => unknown;
+  abortSignal?: AbortSignal;
+}
+
+interface MastraRunnableWorkflow {
+  execute?(args: Record<string, unknown>): Promise<unknown>;
+  createRun(options?: unknown): Promise<{
+    start(args: { inputData?: unknown }): Promise<{
+      status?: string;
+      result?: unknown;
+      error?: unknown;
+    }>;
+    cancel?(): Promise<void>;
+  }>;
 }
 
 interface MastraRoutedNode {
@@ -436,6 +466,8 @@ export class MastraWorkflowCompiler {
           : cursor.parallel(layerSteps);
     }
 
+    this.assertEveryNodeHasStep(document, steps);
+
     const outputMapping = this.buildWorkflowOutputMapping(document);
     if (outputMapping) cursor = cursor.map(outputMapping);
     const workflow = cursor.commit();
@@ -522,25 +554,48 @@ export class MastraWorkflowCompiler {
       step = this.buildIfStep(node);
     } else if (node.kind === GRAPH_MASTRA_SWITCH_KIND) {
       step = this.buildSwitchStep(node);
+    } else if (node.kind === GRAPH_MASTRA_BATCHES_KIND) {
+      step = this.buildBatchesStep(node, document);
     } else if (
       node.kind === GRAPH_MASTRA_FOREACH_KIND ||
       node.kind === GRAPH_MASTRA_WHILE_KIND ||
       node.kind === GRAPH_MASTRA_UNTIL_KIND
     ) {
-      step = this.buildLoopWorkflow(node, document);
+      step = this.buildLoopStep(node, document);
+    } else if (
+      node.kind === GRAPH_MASTRA_WAIT_KIND &&
+      this.isWebhookWait(node)
+    ) {
+      step = this.buildWebhookWaitStep(node, resumeSchemas);
+    } else if (node.kind === GRAPH_MASTRA_BREAK_KIND) {
+      step = this.buildBreakStep(node);
     } else if (node.kind === GRAPH_MASTRA_HUMAN_APPROVAL_KIND) {
       step = this.buildHumanApprovalStep(node, resumeSchemas);
     } else {
       step = this.buildLeafStep(node, degradedSchemas, document);
     }
-    const wrapped =
-      node.kind === GRAPH_MASTRA_FOREACH_KIND ||
-      node.kind === GRAPH_MASTRA_WHILE_KIND ||
-      node.kind === GRAPH_MASTRA_UNTIL_KIND
-        ? step
-        : this.wrapStep(step, node);
+    const wrapped = this.wrapStep(step, node);
     steps.set(node.id, wrapped);
     return wrapped;
+  }
+
+  private assertEveryNodeHasStep(
+    document: GraphWorkflowDocument,
+    steps: Map<string, unknown>
+  ): void {
+    const nodeIds = (document.nodes ?? []).map((node) => node.id);
+    const missing = nodeIds.filter((nodeId) => !steps.has(nodeId));
+    if (missing.length === 0 && steps.size === nodeIds.length) return;
+    throw new GraphExecutionError(
+      `Mastra translation did not produce a step for every node of '${document.id}'`,
+      GRAPH_MASTRA_UNSUPPORTED_TOPOLOGY,
+      {
+        workflowId: document.id,
+        missing,
+        expected: nodeIds.length,
+        produced: steps.size,
+      }
+    );
   }
 
   private wrapStep(step: unknown, node: GraphNodeInstance): unknown {
@@ -565,7 +620,9 @@ export class MastraWorkflowCompiler {
             ? routed.inputs
             : asRecord(args?.inputData);
         return await withMastraRunConcurrency(args?.runId, () =>
-          execute({ ...args, inputData })
+          execute(
+            Object.assign({}, args, { inputData }) as unknown as Record<string, unknown>
+          )
         );
       },
     };
@@ -859,7 +916,188 @@ export class MastraWorkflowCompiler {
     });
   }
 
-  private buildLoopWorkflow(
+  private buildBatchesStep(
+    node: GraphNodeInstance,
+    document: GraphWorkflowDocument
+  ): unknown {
+    if (!node.loop || !node.loop.body) {
+      throw new GraphExecutionError(
+        `Mastra batches node '${node.id}' has no loop body to translate`,
+        GRAPH_MASTRA_UNSUPPORTED_KIND,
+        { nodeId: node.id }
+      );
+    }
+    if (branchGatingOf(document).sensitive.has(node.id)) {
+      throw new GraphExecutionError(
+        `Mastra batches node '${node.id}' is conditionally activated by a branch, which cannot be represented faithfully`,
+        GRAPH_MASTRA_UNSUPPORTED_TOPOLOGY,
+        { nodeId: node.id, workflowId: document.id }
+      );
+    }
+    const body = new MastraWorkflowCompiler({
+      stepHandlers: [...this.handlers.values()],
+      ...(this.evaluateCodeCondition
+        ? { evaluateCodeCondition: this.evaluateCodeCondition }
+        : {}),
+    }).compile(node.loop.body);
+    const parameters = node.parameters ?? {};
+    const itemPort =
+      (parameters["itemPort"] as string | undefined) ?? "batch";
+    const resultPort =
+      (parameters["resultPort"] as string | undefined) ?? "result";
+    const statePort =
+      (parameters["statePort"] as string | undefined) ?? "state";
+    const maxIterations = this.loopMaxIterations(node);
+    const bodyInput = this.buildLoopBodyInput(
+      node.id,
+      body.workflow,
+      (inputData) => ({ [itemPort]: inputData })
+    );
+    return createStep({
+      id: node.id,
+      inputSchema: z.any(),
+      outputSchema: z.any(),
+      execute: async (args: MastraRoutingArgs) => {
+        const inputs = this.routedLoopInputs(node.id, args);
+        const items = inputs["items"];
+        if (!Array.isArray(items)) {
+          throw new GraphInputError("batches input 'items' must be an array");
+        }
+        const batchSizeRaw = Number(
+          inputs["batchSize"] ?? parameters["batchSize"] ?? 1
+        );
+        const batchSize =
+          Number.isFinite(batchSizeRaw) && batchSizeRaw > 0
+            ? Math.floor(batchSizeRaw)
+            : 1;
+        const iterations =
+          items.length > 0 ? Math.ceil(items.length / batchSize) : 0;
+        if (iterations > maxIterations) {
+          throw new GraphLoopLimitError(
+            `Mastra batches loop '${node.id}' exceeded max iterations (${iterations} > ${maxIterations})`
+          );
+        }
+        const results: unknown[] = [];
+        let state = inputs[statePort];
+        let broken = false;
+        for (let i = 0; i < iterations; i++) {
+          const batch = items.slice(i * batchSize, (i + 1) * batchSize);
+          const out = await this.runSubWorkflow(
+            node,
+            bodyInput,
+            batch,
+            args,
+            `batch:${i}`
+          );
+          if (isRecord(out) && out[GRAPH_MASTRA_BREAK_SENTINEL] === true) {
+            if (out["value"] !== undefined) results.push(out["value"]);
+            broken = true;
+            break;
+          }
+          const record = asRecord(out);
+          results.push(
+            Object.prototype.hasOwnProperty.call(record, resultPort)
+              ? record[resultPort]
+              : out
+          );
+          if (Object.prototype.hasOwnProperty.call(record, statePort)) {
+            state = record[statePort];
+          }
+        }
+        const done: Record<string, unknown> = {
+          results,
+          completed: results,
+          iterations: results.length,
+          broken,
+        };
+        if (state !== undefined) done[statePort] = state;
+        const output: Record<string, unknown> = {
+          done,
+          results,
+          completed: results,
+          iterations: results.length,
+          broken,
+        };
+        if (state !== undefined) output[statePort] = state;
+        return output;
+      },
+    });
+  }
+
+  /**
+   * Whether a `core.flow.delay` node waits for an external webhook resume.
+   *
+   * @param node - The delay node instance.
+   * @returns `true` when `resumeOn` resolves to `webhook`.
+   */
+  private isWebhookWait(node: GraphNodeInstance): boolean {
+    const parameters = node.parameters ?? {};
+    const value = parameters["resumeOn"] ?? node.metadata?.["resumeOn"];
+    return value === "webhook";
+  }
+
+  /**
+   * Translates a webhook-resumed Wait node into a Mastra suspending step.
+   *
+   * The step suspends with a `{ resumeOn: "webhook" }` payload on its first
+   * execution and, once resumed through the Mastra resume seam, emits the
+   * caller's `resumeData` (or its `value` member) on the node's `value` output.
+   * A missing suspend surface fails closed rather than silently continuing.
+   *
+   * @param node - The delay node instance.
+   * @param resumeSchemas - The compiled workflow's suspendable-node schema map.
+   * @returns The translated suspending step.
+   */
+  private buildWebhookWaitStep(
+    node: GraphNodeInstance,
+    resumeSchemas: Map<string, z.ZodTypeAny>
+  ): unknown {
+    const parameters = node.parameters ?? {};
+    const resumeSchema = z.any();
+    resumeSchemas.set(node.id, resumeSchema);
+    return createStep({
+      id: node.id,
+      inputSchema: z.any(),
+      outputSchema: z.any(),
+      suspendSchema: z.any(),
+      resumeSchema,
+      execute: async (args: {
+        inputData?: unknown;
+        suspend?: (payload?: unknown) => unknown;
+        resumeData?: unknown;
+      }) => {
+        if (args.resumeData === undefined) {
+          if (typeof args.suspend !== "function") {
+            throw new GraphExecutionError(
+              `Wait node '${node.id}' with resumeOn 'webhook' requires a mastra suspend surface, which was not injected for this run`,
+              GRAPH_MASTRA_UNSUPPORTED_KIND,
+              { nodeId: node.id }
+            );
+          }
+          await args.suspend({
+            resumeOn: "webhook",
+            timeoutMs: parameters["timeoutMs"] ?? null,
+          });
+        }
+        const inputData = asRecord(args.inputData);
+        const fallback =
+          Object.prototype.hasOwnProperty.call(inputData, "value")
+            ? inputData["value"]
+            : inputData;
+        const resumeData = args.resumeData;
+        if (resumeData === undefined) return { value: fallback };
+        return {
+          value:
+            isRecord(resumeData) &&
+            Object.prototype.hasOwnProperty.call(resumeData, "value")
+              ? resumeData["value"]
+              : resumeData,
+        };
+      },
+    });
+  }
+
+  private buildLoopStep(
     node: GraphNodeInstance,
     document: GraphWorkflowDocument
   ): unknown {
@@ -877,21 +1115,51 @@ export class MastraWorkflowCompiler {
         { nodeId: node.id, workflowId: document.id }
       );
     }
-    const parameters = node.parameters ?? {};
     const body = new MastraWorkflowCompiler({
       stepHandlers: [...this.handlers.values()],
       ...(this.evaluateCodeCondition
         ? { evaluateCodeCondition: this.evaluateCodeCondition }
         : {}),
     }).compile(node.loop.body);
+    return this.loopBodyHasBreak(node.loop.body)
+      ? this.buildBreakingLoopStep(node, body)
+      : this.buildNativeLoopStep(node, body);
+  }
 
+  private buildNativeLoopStep(
+    node: GraphNodeInstance,
+    body: MastraCompiledWorkflow
+  ): unknown {
+    const loopWorkflow = this.buildNativeLoopWorkflow(node, body);
+    const step = createStep({
+      id: node.id,
+      inputSchema: z.any(),
+      outputSchema: z.any(),
+      execute: async (args: MastraRoutingArgs) =>
+        await this.runSubWorkflow(
+          node,
+          loopWorkflow,
+          args?.inputData,
+          args,
+          "loop"
+        ),
+    }) as unknown as Record<string, unknown>;
+    step["steps"] = (loopWorkflow as { steps?: unknown }).steps;
+    return step;
+  }
+
+  private buildNativeLoopWorkflow(
+    node: GraphNodeInstance,
+    body: MastraCompiledWorkflow
+  ): unknown {
+    const parameters = node.parameters ?? {};
     if (node.kind === GRAPH_MASTRA_FOREACH_KIND) {
       const itemPort =
         (parameters["itemPort"] as string | undefined) ?? "item";
       const resultPort =
         (parameters["resultPort"] as string | undefined) ?? "result";
       const concurrency =
-        typeof node.loop.concurrency === "number"
+        typeof node.loop?.concurrency === "number"
           ? node.loop.concurrency
           : undefined;
       const bodyInput = this.buildLoopBodyInput(
@@ -899,7 +1167,7 @@ export class MastraWorkflowCompiler {
         body.workflow,
         (inputData) => ({ [itemPort]: inputData })
       );
-      const loopWorkflow = createWorkflow({
+      return createWorkflow({
         id: node.id,
         inputSchema: z.any(),
         outputSchema: z.any(),
@@ -929,7 +1197,6 @@ export class MastraWorkflowCompiler {
           };
         })
         .commit();
-      return loopWorkflow;
     }
 
     const statePort =
@@ -938,30 +1205,7 @@ export class MastraWorkflowCompiler {
       (parameters["inputPort"] as string | undefined) ?? statePort;
     const outputPort =
       (parameters["outputPort"] as string | undefined) ?? statePort;
-    const condition = (parameters["condition"] ?? node.metadata?.["condition"]) as
-      | Condition
-      | undefined;
-    const codeEvaluator = this.evaluateCodeCondition;
-    let asyncPredicate: (args: {
-      inputData?: unknown;
-      state?: unknown;
-    }) => Promise<boolean>;
-    if (condition && isCodeCondition(condition) && codeEvaluator) {
-      // A code condition runs host-side in the engine's sandbox, with the
-      // loop state as `$input`.
-      asyncPredicate = async (args) => {
-        const state = args?.inputData ?? args?.state;
-        return codeEvaluator(
-          condition,
-          isRecord(state) ? { ...state, state } : { state },
-          node.id
-        );
-      };
-    } else {
-      assertMastraConditionSupported(condition, node.id);
-      const predicate = mastraConditionPredicate(condition!, "loop");
-      asyncPredicate = async (args) => predicate(args);
-    }
+    const asyncPredicate = this.buildLoopPredicate(node);
     const bodyInput = this.buildLoopBodyInput(
       node.id,
       body.workflow,
@@ -997,6 +1241,267 @@ export class MastraWorkflowCompiler {
         state: args?.inputData,
       }))
       .commit();
+  }
+
+  private buildBreakingLoopStep(
+    node: GraphNodeInstance,
+    body: MastraCompiledWorkflow
+  ): unknown {
+    return node.kind === GRAPH_MASTRA_FOREACH_KIND
+      ? this.buildBreakingForeachStep(node, body)
+      : this.buildBreakingWhileStep(node, body);
+  }
+
+  private buildBreakingForeachStep(
+    node: GraphNodeInstance,
+    body: MastraCompiledWorkflow
+  ): unknown {
+    const parameters = node.parameters ?? {};
+    const itemPort =
+      (parameters["itemPort"] as string | undefined) ?? "item";
+    const resultPort =
+      (parameters["resultPort"] as string | undefined) ?? "result";
+    const statePort =
+      (parameters["statePort"] as string | undefined) ?? "state";
+    const bodyInput = this.buildLoopBodyInput(
+      node.id,
+      body.workflow,
+      (inputData) => ({ [itemPort]: inputData })
+    );
+    return createStep({
+      id: node.id,
+      inputSchema: z.any(),
+      outputSchema: z.any(),
+      execute: async (args: MastraRoutingArgs) => {
+        const inputs = this.routedLoopInputs(node.id, args);
+        const items = inputs["items"];
+        if (!Array.isArray(items)) {
+          throw new GraphInputError(
+            "foreach input 'items' must be an array"
+          );
+        }
+        const sliceRaw = Number(inputs["slice"] ?? 1);
+        const slice =
+          Number.isFinite(sliceRaw) && sliceRaw > 0
+            ? Math.floor(sliceRaw)
+            : 1;
+        const iterations =
+          slice > 1 ? Math.ceil(items.length / slice) : items.length;
+        const results: unknown[] = [];
+        let state = inputs["state"];
+        let broken = false;
+        for (let i = 0; i < iterations; i++) {
+          const sliceItems =
+            slice > 1 ? items.slice(i * slice, i * slice + slice) : items[i];
+          const out = await this.runSubWorkflow(
+            node,
+            bodyInput,
+            sliceItems,
+            args,
+            `iter:${i}`
+          );
+          if (isRecord(out) && out[GRAPH_MASTRA_BREAK_SENTINEL] === true) {
+            if (out["value"] !== undefined) results.push(out["value"]);
+            broken = true;
+            break;
+          }
+          const record = asRecord(out);
+          results.push(
+            Object.prototype.hasOwnProperty.call(record, resultPort)
+              ? record[resultPort]
+              : out
+          );
+          if (Object.prototype.hasOwnProperty.call(record, statePort)) {
+            state = record[statePort];
+          }
+        }
+        const output: Record<string, unknown> = {
+          results,
+          completed: results,
+          iterations: results.length,
+          broken,
+        };
+        if (state !== undefined) output[statePort] = state;
+        return output;
+      },
+    });
+  }
+
+  private buildBreakingWhileStep(
+    node: GraphNodeInstance,
+    body: MastraCompiledWorkflow
+  ): unknown {
+    const parameters = node.parameters ?? {};
+    const statePort =
+      (parameters["statePort"] as string | undefined) ?? "state";
+    const inputPort =
+      (parameters["inputPort"] as string | undefined) ?? statePort;
+    const outputPort =
+      (parameters["outputPort"] as string | undefined) ?? statePort;
+    const predicate = this.buildLoopPredicate(node);
+    const bodyInput = this.buildLoopBodyInput(
+      node.id,
+      body.workflow,
+      (inputData) => ({ [inputPort]: inputData })
+    );
+    const isWhile = node.kind === GRAPH_MASTRA_WHILE_KIND;
+    const maxIterations = this.loopMaxIterations(node);
+    return createStep({
+      id: node.id,
+      inputSchema: z.any(),
+      outputSchema: z.any(),
+      execute: async (args: MastraRoutingArgs) => {
+        const inputs = this.routedLoopInputs(node.id, args);
+        let state = inputs[statePort];
+        let iterations = 0;
+        let broken = false;
+        while (true) {
+          if (iterations >= maxIterations) {
+            throw new GraphLoopLimitError(
+              `Mastra loop '${node.id}' exceeded max iterations (${maxIterations})`
+            );
+          }
+          const out = await this.runSubWorkflow(
+            node,
+            bodyInput,
+            state,
+            args,
+            `iter:${iterations}`
+          );
+          iterations += 1;
+          if (isRecord(out) && out[GRAPH_MASTRA_BREAK_SENTINEL] === true) {
+            if (out["value"] !== undefined) state = out["value"];
+            broken = true;
+            break;
+          }
+          const record = asRecord(out);
+          state = Object.prototype.hasOwnProperty.call(record, outputPort)
+            ? record[outputPort]
+            : out;
+          const keepGoing = await predicate({ inputData: state, state });
+          if (isWhile ? !keepGoing : keepGoing) break;
+        }
+        const output: Record<string, unknown> = {
+          [outputPort]: state,
+          state,
+        };
+        if (broken) output["broken"] = true;
+        return output;
+      },
+    });
+  }
+
+  private buildBreakStep(node: GraphNodeInstance): unknown {
+    return createStep({
+      id: node.id,
+      inputSchema: z.any(),
+      outputSchema: z.any(),
+      execute: async (args: MastraRoutingArgs) => {
+        const input = asRecord(args?.inputData);
+        const sentinel = {
+          [GRAPH_MASTRA_BREAK_SENTINEL]: true,
+          value: input["value"],
+        };
+        if (typeof args?.bail === "function") return args.bail(sentinel);
+        return sentinel;
+      },
+    });
+  }
+
+  private loopBodyHasBreak(body: GraphWorkflowDocument): boolean {
+    return (body.nodes ?? []).some(
+      (node) => node.kind === GRAPH_MASTRA_BREAK_KIND
+    );
+  }
+
+  private routedLoopInputs(
+    nodeId: string,
+    args: MastraRoutingArgs
+  ): Record<string, unknown> {
+    const envelope = asRecord(args?.inputData)[GRAPH_MASTRA_ROUTED_ENVELOPE];
+    const routed = asRecord(envelope)[nodeId] as MastraRoutedNode | undefined;
+    if (routed && isRecord(routed.inputs)) return routed.inputs;
+    return asRecord(args?.inputData);
+  }
+
+  private async runSubWorkflow(
+    node: GraphNodeInstance,
+    workflow: unknown,
+    inputData: unknown,
+    args: MastraRoutingArgs,
+    suffix: string
+  ): Promise<unknown> {
+    const runnable = workflow as MastraRunnableWorkflow;
+    const baseRunId = args?.runId ?? "mastra";
+    const nestedRunId = `${baseRunId}:${node.id}:${suffix}`;
+    const signal = args?.abortSignal ?? new AbortController().signal;
+    const context = args as Record<string, unknown> | undefined;
+    const hasStepContext =
+      typeof context?.["setState"] === "function" &&
+      typeof context?.["suspend"] === "function" &&
+      typeof signal.addEventListener === "function";
+    if (typeof runnable.execute === "function" && hasStepContext) {
+      return await runnable.execute(
+        Object.assign({}, args, {
+          runId: nestedRunId,
+          inputData,
+          abortSignal: signal,
+        }) as unknown as Record<string, unknown>
+      );
+    }
+    const run = await runnable.createRun({ runId: nestedRunId });
+    const cancel = () => {
+      Promise.resolve(run.cancel?.()).catch(() => undefined);
+    };
+    if (typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", cancel, { once: true });
+    }
+    try {
+      const outcome = await run.start({ inputData });
+      if (outcome?.status && outcome.status !== "success") {
+        if (outcome.error instanceof Error) throw outcome.error;
+        throw new GraphExecutionError(
+          `Mastra sub-workflow '${node.id}' did not succeed`,
+          GRAPH_MASTRA_UNSUPPORTED_TOPOLOGY,
+          { nodeId: node.id, status: outcome.status }
+        );
+      }
+      return outcome?.result;
+    } finally {
+      if (typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", cancel);
+      }
+    }
+  }
+
+  private buildLoopPredicate(
+    node: GraphNodeInstance
+  ): (args: { inputData?: unknown; state?: unknown }) => Promise<boolean> {
+    const parameters = node.parameters ?? {};
+    const condition = (parameters["condition"] ??
+      node.metadata?.["condition"]) as Condition | undefined;
+    const codeEvaluator = this.evaluateCodeCondition;
+    if (condition && isCodeCondition(condition) && codeEvaluator) {
+      return async (args) => {
+        const state = args?.inputData ?? args?.state;
+        return codeEvaluator(
+          condition,
+          isRecord(state) ? { ...state, state } : { state },
+          node.id
+        );
+      };
+    }
+    assertMastraConditionSupported(condition, node.id);
+    const predicate = mastraConditionPredicate(condition!, "loop");
+    return async (args) => predicate(args);
+  }
+
+  private loopMaxIterations(node: GraphNodeInstance): number {
+    const declared =
+      node.parameters?.["maxIterations"] ??
+      (node.metadata?.["loop"] as { maxIterations?: unknown } | undefined)
+        ?.maxIterations;
+    return typeof declared === "number" && declared > 0 ? declared : 1000;
   }
 
   private buildLoopBodyInput(

@@ -34,6 +34,8 @@ export interface NodeContextOptions {
   emit?: (event: Partial<GraphExecutionEvent>) => Promise<void>;
   /** Context path from the workflow root to the node. */
   path?: string[];
+  /** Run-level abort signal forwarded to the node (e.g. a webhook wait). */
+  abortSignal?: AbortSignal;
 }
 
 /**
@@ -79,7 +81,8 @@ export function buildNodeContext(
     options.path ?? [kind],
     options.emit ?? (async () => {}),
     options.contextMetadata ?? {},
-    options.engine
+    options.engine,
+    options.abortSignal
   );
 }
 

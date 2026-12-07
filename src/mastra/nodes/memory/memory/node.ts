@@ -19,12 +19,24 @@ import { mastraNodeRuntimeOf } from "../../MastraNodeExecutionServices";
 import { MASTRA_AGENT_ZONE } from "../../zones";
 import {
   MASTRA_MEMORY_PROVIDERS,
+  mastraMemoryConfigFromGraphMemory,
   mastraMemoryDescriptorOf,
+  defaultMastraMemoryService,
+  graphMemoryConfigFromMastraMemory,
   type MastraMemoryConfig,
   type MastraMemoryProvider,
+  type MastraMemoryService,
 } from "../../../MastraMemory";
-import { GRAPH_MASTRA_MEMORY_PROVIDER_UNKNOWN } from "../../../types";
+import {
+  GRAPH_MASTRA_MEMORY_PROVIDER_UNKNOWN,
+  GRAPH_MASTRA_MEMORY_UNAVAILABLE,
+} from "../../../types";
 import { GraphExecutionError } from "../../../../engine/errors/GraphExecutionError";
+import {
+  mergeGraphMemoryConfig,
+} from "../../../../engine/memory/GraphMemoryConfig";
+import { graphMemoryScopeOfContext } from "../../../../engine/memory/GraphMemoryScope";
+import type { GraphExecutionContext } from "../../../../engine/execution/GraphExecutionContext";
 import type {
   GraphExecutionValues,
   GraphNodeExecutionRequest,
@@ -36,6 +48,16 @@ export type AgentMemoryInput = Record<string, unknown>;
 /** Outputs produced by the memory node. */
 export interface AgentMemoryOutput {
   resource: unknown;
+}
+
+/** Reads an optional host-injected memory service off the node request. */
+function memoryServiceOf(
+  request: GraphNodeExecutionRequest<AgentMemoryInput>
+): MastraMemoryService | undefined {
+  const services = mastraNodeRuntimeOf(request)?.services as
+    | { memory?: MastraMemoryService }
+    | undefined;
+  return services?.memory;
 }
 
 /**
@@ -70,13 +92,44 @@ export class AgentMemoryNode extends GraphNode<
    * @return {GraphExecutionValues} The `resource` output value.
    */
   override execute(
-    request: GraphNodeExecutionRequest<AgentMemoryInput>
-  ): GraphExecutionValues {
+    request: GraphNodeExecutionRequest<AgentMemoryInput>,
+    context?: GraphExecutionContext
+  ): GraphExecutionValues | Promise<GraphExecutionValues> {
     const config = this.configOf(request);
-    return {
-      ...request.inputs,
-      resource: mastraMemoryDescriptorOf(config),
-    };
+    if (!config.memoryConfigId) {
+      return {
+        ...request.inputs,
+        resource: mastraMemoryDescriptorOf(config),
+      };
+    }
+    // A persisted reference is loaded and merged with the inline fields. The
+    // synchronous validation above still fails closed for a malformed inline
+    // provider; persistence is only required for an actual reference.
+    const service = memoryServiceOf(request) ?? defaultMastraMemoryService();
+    if (!service.hasPersistence) {
+      throw new GraphExecutionError(
+        `Memory configuration '${config.memoryConfigId}' is a persisted reference but no memory persistence is configured; bind a GraphMemoryService`,
+        GRAPH_MASTRA_MEMORY_UNAVAILABLE,
+        { memoryConfigId: config.memoryConfigId }
+      );
+    }
+    return (async () => {
+      const stored = await service.getMemoryConfig(
+        config.memoryConfigId as string,
+        graphMemoryScopeOfContext(context)
+      );
+      const inline = graphMemoryConfigFromMastraMemory(config);
+      // The defaulted provider is not an authored override: keep the stored
+      // provider unless the node explicitly declares one.
+      if (this.provider === undefined) delete inline.provider;
+      const merged = mergeGraphMemoryConfig(stored, inline);
+      return {
+        ...request.inputs,
+        resource: mastraMemoryDescriptorOf(
+          mastraMemoryConfigFromGraphMemory(merged)
+        ),
+      };
+    })();
   }
 
   /**
@@ -131,11 +184,17 @@ export class AgentMemoryNode extends GraphNode<
       provider: provider as MastraMemoryProvider,
     };
     if (this.memoryId !== undefined) config.id = this.memoryId;
+    if (this.memoryConfigId !== undefined) {
+      config.memoryConfigId = this.memoryConfigId;
+    }
     if (this.threadId !== undefined) config.threadId = this.threadId;
     if (this.resourceId !== undefined) config.resourceId = this.resourceId;
     if (this.lastMessages !== undefined) config.lastMessages = this.lastMessages;
     if (this.semanticRecall !== undefined) {
       config.semanticRecall = this.semanticRecall;
+    }
+    if (this.workingMemoryEnabled !== undefined) {
+      config.workingMemoryEnabled = this.workingMemoryEnabled;
     }
     if (this.generateTitle !== undefined) config.generateTitle = this.generateTitle;
     if (this.memoryOptions !== undefined) config.memoryOptions = this.memoryOptions;
@@ -169,6 +228,17 @@ export class AgentMemoryNode extends GraphNode<
   })
   @input({ handle: "memoryId", userControlled: true })
   memoryId?: string;
+
+  /**
+   * Reference to a persisted `GraphMemoryConfig` row. When set, the stored
+   * configuration is the base and these inline fields override it.
+   */
+  @uielement("ngx-decaf-crud-field", {
+    label: "graph.node.agent.memory.fields.memoryConfigId.label",
+    type: "text",
+  })
+  @input({ handle: "memoryConfigId", userControlled: true })
+  memoryConfigId?: string;
 
   /** The conversation thread id the agent's invocations bind to. */
   @uielement("ngx-decaf-crud-field", {
@@ -214,6 +284,14 @@ export class AgentMemoryNode extends GraphNode<
   })
   @input({ handle: "workingMemoryTemplate", userControlled: true })
   workingMemoryTemplate?: string;
+
+  /** Whether working memory is enabled when no template is configured. */
+  @uielement("ngx-decaf-crud-field", {
+    label: "graph.node.agent.memory.fields.workingMemoryEnabled.label",
+    type: "checkbox",
+  })
+  @input({ handle: "workingMemoryEnabled", userControlled: true })
+  workingMemoryEnabled?: boolean;
 
   /** Whether mastra generates thread titles. */
   @uielement("ngx-decaf-crud-field", {

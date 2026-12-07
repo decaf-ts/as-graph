@@ -70,6 +70,21 @@ export function uncoveredKinds(
 }
 
 /**
+ * Lists the config combinations no fixture in a list exercises.
+ *
+ * @param fixtures - The fixtures of one registry.
+ * @param combos - The config combinations expected to be covered.
+ * @returns The uncovered combinations (empty when complete).
+ */
+export function uncoveredConfigCombos(
+  fixtures: readonly GraphWorkflowFixture[],
+  combos: readonly GraphConfigCombo[] = ALL_CONFIG_COMBOS
+): GraphConfigCombo[] {
+  const covered = new Set(fixtures.flatMap((fixture) => fixture.combos));
+  return combos.filter((combo) => !covered.has(combo));
+}
+
+/**
  * Normalises a fixture's shared metadata so every registry entry records its
  * family, primary engine, target kinds, capabilities, host services, and
  * engine-aware expectation. Values stay JSON-safe.

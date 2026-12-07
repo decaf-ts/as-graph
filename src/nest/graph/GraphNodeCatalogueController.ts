@@ -37,6 +37,7 @@ import {
   isGraphJsonSafeValue,
 } from "../../shared/graph";
 import { GraphNodeCatalogue } from "../../";
+import { graphWorkflowOwnerOf } from "../../engine/services/GraphWorkflowService";
 import type {
   GraphNodeResolutionContext,
   GraphResolvedNodeManifest,
@@ -155,6 +156,15 @@ export class GraphNodeCatalogueController {
     if (!this.requestContext) {
       throw new HttpException(
         "Graph node catalogue access requires an authenticated request context",
+        HttpStatus.UNAUTHORIZED
+      );
+    }
+    if (
+      graphWorkflowOwnerOf(this.requestContext, { requireVerified: true }) ===
+      undefined
+    ) {
+      throw new HttpException(
+        "Graph node catalogue access requires an authenticated user",
         HttpStatus.UNAUTHORIZED
       );
     }

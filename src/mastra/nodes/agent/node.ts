@@ -32,6 +32,7 @@ import type {
   GraphExecutionValues,
   GraphNodeExecutionRequest,
 } from "../../../engine/types";
+import type { GraphWorkspaceReference } from "../../../engine/workspaces/GraphWorkspaceConfig";
 import {
   mastraServiceUnavailableCode,
   requireMastraNodeService,
@@ -315,13 +316,17 @@ export class AgentNode extends GraphNode<AgentNodeInput, AgentNodeOutput> {
   })
   model!: unknown;
 
-  /** Structural connection to the agent's workspace/context (bottom). */
+  /**
+   * Typed structural connection to the agent's workspace (bottom). Carries a
+   * JSON-safe workspace reference/inline config supplied by a
+   * `core.agent.workspace` node — never a live Mastra instance.
+   */
   @connection({
     category: "workspace",
     handle: "workspace",
     zone: { side: "bottom", align: "start", order: 2 },
   })
-  workspace!: unknown;
+  workspace?: GraphWorkspaceReference;
 }
 
 /**

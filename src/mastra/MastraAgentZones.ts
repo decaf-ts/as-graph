@@ -20,6 +20,8 @@ import {
   type MastraModelAdapterConfig,
 } from "./MastraAgentModelAdapter";
 import { MASTRA_AGENT_ZONE } from "./nodes/zones";
+import { MASTRA_AGENT_WORKSPACE_ZONE } from "./nodes/workspace/constants";
+import { defaultMastraWorkspaceResolverHandle } from "./MastraWorkspaceService";
 import { GRAPH_MASTRA_AGENT_UNAVAILABLE } from "./types";
 import {
   connectedMastraMemoryWiringOf,
@@ -157,6 +159,8 @@ export interface MastraAgentZoneWiring {
   delegationHooks: MastraDelegationHookWiring[];
   scorers: MastraAgentZoneNodeWiring[];
   sandbox: MastraAgentZoneNodeWiring[];
+  /** `core.agent.workspace` nodes on the `workspace` zone. */
+  workspace: MastraAgentZoneNodeWiring[];
   /** Sub-agents on the `subagents` zone. */
   subAgents: MastraSubAgentWiring[];
 }
@@ -263,6 +267,7 @@ export function connectedMastraZoneWiringOf(
     delegationHooks: [],
     scorers: [],
     sandbox: [],
+    workspace: [],
     subAgents: [],
   };
   for (const edge of document.edges ?? []) {
@@ -355,6 +360,9 @@ export function connectedMastraZoneWiringOf(
         break;
       case MASTRA_AGENT_ZONE.sandbox:
         wiring.sandbox.push(generic);
+        break;
+      case MASTRA_AGENT_WORKSPACE_ZONE:
+        wiring.workspace.push(generic);
         break;
       case MASTRA_AGENT_ZONE.subagents: {
         if (node.kind !== MASTRA_SUB_AGENT_KIND || source.port !== "parent") {
@@ -455,12 +463,130 @@ export interface MastraGraphAgentFactoryOptions {
     scorerId: string,
     wiring: MastraAgentZoneNodeWiring
   ) => unknown | Promise<unknown>;
-  /** Builds the agent workspace for a wired sandbox node. */
+  /**
+   * Resolves the live agent workspace for a wired `core.agent.workspace` node.
+   *
+   * Defaults to the lifecycle-aware `defaultMastraWorkspaceResolverHandle`,
+   * which builds an initialized workspace through `MastraWorkspaceService` and
+   * returns a disposer the factory registers for teardown (SAA-2672 F6). A host
+   * may override it, returning either a live workspace or a
+   * {@link MastraAgentWorkspaceHandle} to own workspace lifecycle.
+   */
   resolveWorkspace?: (
     wiring: MastraAgentZoneNodeWiring
-  ) => unknown | Promise<unknown>;
+  ) =>
+    | MastraAgentWorkspaceResolution
+    | Promise<MastraAgentWorkspaceResolution>;
   /** Observes every wired tool hook as it fires. */
   onHook?: (event: MastraAgentHookEvent) => void | Promise<void>;
+}
+
+/**
+ * A live workspace plus a disposer, as returned by the lifecycle-aware
+ * workspace resolver. Hosts that own workspace lifecycle return this shape so
+ * the agent factory can release the workspace on teardown (SAA-2672 F6).
+ */
+export interface MastraAgentWorkspaceHandle {
+  /** The live workspace attached to the agent. */
+  workspace: unknown;
+  /** Destroys the workspace; may be sync or async and must be idempotent. */
+  dispose?: () => void | Promise<void>;
+}
+
+/**
+ * What a workspace resolver may return: a plain live workspace (the factory
+ * derives a `destroy()` disposer from it) or an explicit
+ * {@link MastraAgentWorkspaceHandle}.
+ */
+export type MastraAgentWorkspaceResolution =
+  | unknown
+  | MastraAgentWorkspaceHandle;
+
+/**
+ * Whether a resolver result is an explicit {@link MastraAgentWorkspaceHandle}.
+ *
+ * @param value - The value to test.
+ * @returns {boolean} `true` when `value` is a `{ workspace, dispose }` handle.
+ */
+function isMastraAgentWorkspaceHandle(
+  value: unknown
+): value is MastraAgentWorkspaceHandle {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    "workspace" in (value as Record<string, unknown>) &&
+    typeof (value as MastraAgentWorkspaceHandle).dispose === "function"
+  );
+}
+
+/**
+ * Normalizes a resolver result into a workspace plus an idempotent disposer.
+ *
+ * A plain live workspace's own `destroy()` is used as the disposer; a
+ * resolver-returned handle keeps its explicit disposer.
+ *
+ * @param resolution - The workspace or handle returned by a resolver.
+ * @returns The live workspace and its disposer.
+ */
+function workspaceDisposerOf(resolution: unknown): {
+  workspace: unknown;
+  dispose: () => Promise<void>;
+} {
+  if (isMastraAgentWorkspaceHandle(resolution)) {
+    const dispose = resolution.dispose;
+    return {
+      workspace: resolution.workspace,
+      dispose: async () => {
+        await dispose?.call(resolution);
+      },
+    };
+  }
+  const workspace = resolution;
+  return {
+    workspace,
+    dispose: async () => {
+      const destroy = (workspace as { destroy?: unknown } | undefined)?.destroy;
+      if (typeof destroy === "function") {
+        await (destroy as () => Promise<void>).call(workspace);
+      }
+    },
+  };
+}
+
+/**
+ * Attaches a workspace disposer to a built agent.
+ *
+ * The factory collects every workspace resolved while building an agent
+ * (including sub-agents) and exposes them through a non-enumerable `dispose()`
+ * on the agent, so the run/host can release the live workspaces on teardown.
+ * An agent that already declares `dispose` is never clobbered.
+ *
+ * @param agent - The built mastra agent.
+ * @param disposers - The workspace disposers collected during this build.
+ */
+function attachAgentWorkspaceDisposer(
+  agent: unknown,
+  disposers: Set<() => Promise<void>>
+): void {
+  if (!agent || typeof agent !== "object") return;
+  const target = agent as Record<string, unknown>;
+  if (target["dispose"] !== undefined) return;
+  Object.defineProperty(agent, "dispose", {
+    configurable: true,
+    enumerable: false,
+    value: async () => {
+      const failures: unknown[] = [];
+      for (const dispose of [...disposers]) {
+        try {
+          await dispose();
+          disposers.delete(dispose);
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      if (failures.length) throw failures[0];
+    },
+  });
 }
 
 /**
@@ -689,7 +815,8 @@ export function createMastraGraphAgentFactory(
     node: GraphNodeInstance,
     memories: readonly unknown[] | undefined,
     wiring: MastraAgentZoneWiring | undefined,
-    processors?: MastraAgentWiredProcessors
+    processors: MastraAgentWiredProcessors | undefined,
+    workspaceDisposers: Set<() => Promise<void>>
   ): Promise<unknown> => {
     const parameters = (node.parameters ?? {}) as Record<string, unknown>;
     const effectiveAdapter = adapter ?? options.defaultModelAdapter;
@@ -732,9 +859,49 @@ export function createMastraGraphAgentFactory(
       scorers[scorerId] = { scorer };
     }
     let workspace: unknown;
+    const workspaceNodes = wiring?.workspace ?? [];
     const sandboxes = wiring?.sandbox ?? [];
-    if (sandboxes.length > 0) {
-      workspace = await options.resolveWorkspace?.(sandboxes[0]);
+    if (workspaceNodes.length > 1) {
+      throw new GraphExecutionError(
+        `Agent node '${node.id}' has more than one workspace wired onto its 'workspace' zone; connect exactly one core.agent.workspace node`,
+        GRAPH_MASTRA_AGENT_ZONE_UNSUPPORTED,
+        { nodeId: node.id, zone: "workspace", wired: workspaceNodes.map((entry) => entry.nodeId) }
+      );
+    }
+    // F8: a workspace and a sandbox both wired must fail closed rather than
+    // silently drop the sandbox (the workspace branch would otherwise win).
+    if (workspaceNodes.length > 0 && sandboxes.length > 0) {
+      throw new GraphExecutionError(
+        `Agent node '${node.id}' has both a core.agent.workspace and a sandbox wired onto its agent zones; connect exactly one workspace or sandbox source`,
+        GRAPH_MASTRA_AGENT_ZONE_UNSUPPORTED,
+        {
+          nodeId: node.id,
+          zone: "workspace",
+          workspace: workspaceNodes.map((entry) => entry.nodeId),
+          sandbox: sandboxes.map((entry) => entry.nodeId),
+        }
+      );
+    }
+    if (workspaceNodes.length === 1) {
+      // A first-class workspace is resolved through the decaf workspace service
+      // by default; a host may override `resolveWorkspace`. The resolver may
+      // return a workspace or a lifecycle handle (SAA-2672 F6).
+      const resolved = await (
+        options.resolveWorkspace ?? defaultMastraWorkspaceResolverHandle
+      )(workspaceNodes[0]);
+      const handle = workspaceDisposerOf(resolved);
+      workspace = handle.workspace;
+      workspaceDisposers.add(handle.dispose);
+      if (workspace === undefined || workspace === null) {
+        unsupported("workspace", workspaceNodes.map((entry) => entry.nodeId));
+      }
+    } else if (sandboxes.length > 0) {
+      const resolved = await options.resolveWorkspace?.(sandboxes[0]);
+      if (resolved !== undefined && resolved !== null) {
+        const handle = workspaceDisposerOf(resolved);
+        workspace = handle.workspace;
+        workspaceDisposers.add(handle.dispose);
+      }
       if (workspace === undefined || workspace === null) {
         unsupported("sandbox", sandboxes.map((entry) => entry.nodeId));
       }
@@ -774,7 +941,8 @@ export function createMastraGraphAgentFactory(
         entry.node,
         entry.memories,
         entry.wiring,
-        entry.processors
+        entry.processors,
+        workspaceDisposers
       );
     }
     const delegation = mastraDelegationConfigOf(
@@ -830,6 +998,17 @@ export function createMastraGraphAgentFactory(
         : {}),
     });
   };
-  return (adapter, node, memories, wiring) =>
-    build(adapter, node, memories, wiring);
+  return async (adapter, node, memories, wiring) => {
+    const workspaceDisposers = new Set<() => Promise<void>>();
+    const agent = await build(
+      adapter,
+      node,
+      memories,
+      wiring,
+      undefined,
+      workspaceDisposers
+    );
+    attachAgentWorkspaceDisposer(agent, workspaceDisposers);
+    return agent;
+  };
 }

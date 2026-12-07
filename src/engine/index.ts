@@ -14,6 +14,7 @@ export * from "./types";
 export * from "./decorators";
 
 export * from "./errors/GraphExecutionError";
+export * from "./errors/GraphErrorRegistry";
 export * from "./errors/GraphCycleError";
 export * from "./errors/GraphInputError";
 export * from "./errors/GraphLoopLimitError";
@@ -31,6 +32,7 @@ export * from "./events/GraphExecutionEventFactory";
 
 export * from "./auth";
 export * from "./credentials/GraphNodeCredentials";
+export * from "./workspaces";
 
 export * from "./execution/GraphExecutionContext";
 export * from "./execution/GraphNodeExecutor";

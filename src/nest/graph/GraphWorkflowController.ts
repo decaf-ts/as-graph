@@ -38,6 +38,8 @@ import type { GraphWorkflowDocumentLimits } from "../../engine/validation/GraphW
 import { toIsoDateString } from "./servingDates";
 import {
   GRAPH_SERVING_INTERNAL_ERROR_MESSAGE,
+  graphErrorHttpBody,
+  graphErrorHttpStatus,
   logUnmappedGraphServingError,
   type GraphServingErrorCorrelation,
 } from "./servingErrors";
@@ -113,6 +115,10 @@ function graphWorkflowHttpErrorOf(
       HttpStatus.FORBIDDEN
     );
   }
+  const graphStatus = graphErrorHttpStatus(e);
+  if (graphStatus !== undefined) {
+    return new HttpException(graphErrorHttpBody(e), graphStatus);
+  }
   if (e instanceof NotFoundError) {
     return new NotFoundException(e.message);
   }
@@ -185,7 +191,10 @@ export class GraphWorkflowController {
         HttpStatus.UNAUTHORIZED
       );
     }
-    if (graphWorkflowOwnerOf(this.requestContext) === undefined) {
+    if (
+      graphWorkflowOwnerOf(this.requestContext, { requireVerified: true }) ===
+      undefined
+    ) {
       throw new HttpException(
         "Graph workflow access requires an authenticated user",
         HttpStatus.UNAUTHORIZED

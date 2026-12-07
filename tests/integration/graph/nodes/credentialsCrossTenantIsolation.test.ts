@@ -327,6 +327,7 @@ const JSONB_TABLES = new Set<string>([
   "storage_bindings",
   "credentials",
   "secrets",
+  "secret_peppers",
 ]);
 
 const NATIVE_COLUMN_TYPES: unknown[] = [
@@ -407,7 +408,7 @@ function flavourModelsForTypeorm(): void {
   // `pkOnCreate` handler registered without its handler arguments.
   const { TypeORMFlavour } = typeormRequire("index.cjs");
   const models = siblingRequire("namespaces/models/index.cjs");
-  const { Secret } = siblingRequire("secrets/index.cjs");
+  const { Secret, SecretPepper } = siblingRequire("secrets/index.cjs");
   const list = [
     "Tenant",
     "TenantProfile",
@@ -432,7 +433,7 @@ function flavourModelsForTypeorm(): void {
     "Credential",
   ].map((name) => models[name]);
 
-  for (const model of [...list, Secret]) {
+  for (const model of [...list, Secret, SecretPepper]) {
     uses(TypeORMFlavour)(model as never);
   }
 }

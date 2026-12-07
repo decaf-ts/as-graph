@@ -11,6 +11,7 @@ import { input, node, output } from "../../../shared/graph";
 import { GraphNode, graphDefaultInput } from "../../base";
 import type { GraphExecutionContext } from "../../../engine/execution/GraphExecutionContext";
 import { GraphExecutionError } from "../../../engine/errors/GraphExecutionError";
+import { GraphInputError } from "../../../engine/errors/GraphInputError";
 import { GRAPH_DELAY_MAX_MS } from "../../../engine/constants";
 import type {
   GraphExecutionValues,
@@ -79,6 +80,107 @@ export function waitForGraphDelay(
 }
 
 /**
+ * How a Wait/Delay node is resumed.
+ *
+ * - `duration` waits for `timeoutMs` in-process (the pre-existing behaviour).
+ * - `date` waits until the instant named by `resumeAt`.
+ * - `webhook` suspends until an external resume supplies `resumeData` (the
+ *   Mastra driver through its suspend/resume seam; the local driver through the
+ *   backend's cooperative wait registry).
+ */
+export type GraphWaitResumeMode = "duration" | "date" | "webhook";
+
+/** Resume modes the delay node accepts. */
+export const GRAPH_WAIT_RESUME_MODES: readonly GraphWaitResumeMode[] = [
+  "duration",
+  "date",
+  "webhook",
+];
+
+/**
+ * Normalises a configured `resumeOn` value.
+ *
+ * @param value - The raw `resumeOn` input/parameter.
+ * @returns The resume mode, defaulting to `duration` when unset.
+ * @throws {GraphInputError} When the value is not a supported mode.
+ */
+export function resolveGraphWaitResumeMode(
+  value: unknown
+): GraphWaitResumeMode {
+  if (value === undefined || value === null || value === "") return "duration";
+  if (
+    typeof value === "string" &&
+    (GRAPH_WAIT_RESUME_MODES as readonly string[]).includes(value)
+  ) {
+    return value as GraphWaitResumeMode;
+  }
+  throw new GraphInputError(
+    `Unsupported Wait resume mode '${String(value)}'; expected one of ${GRAPH_WAIT_RESUME_MODES.join(
+      ", "
+    )}`
+  );
+}
+
+/**
+ * Resolves the delay, in milliseconds, from now until a configured resume
+ * instant.
+ *
+ * Accepts a `Date`, an epoch-millisecond `number`, or an ISO-8601 / parseable
+ * `string`. An instant in the past yields `0` (the node continues immediately).
+ *
+ * @param value - The raw `resumeAt` input/parameter.
+ * @param now - The reference instant in epoch milliseconds. Defaults to `Date.now()`.
+ * @returns The non-negative wait, in milliseconds.
+ * @throws {GraphInputError} When `resumeAt` is missing or not a valid instant.
+ */
+export function graphWaitUntilMs(
+  value: unknown,
+  now: number = Date.now()
+): number {
+  let target: number | undefined;
+  if (value instanceof Date) {
+    target = value.getTime();
+  } else if (typeof value === "number") {
+    target = value;
+  } else if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Date.parse(value);
+    target = Number.isFinite(parsed) ? parsed : Number(value);
+  }
+  if (target === undefined || !Number.isFinite(target)) {
+    throw new GraphInputError(
+      "Wait node with resumeOn 'date' requires a valid resumeAt date/timestamp"
+    );
+  }
+  return Math.max(0, Math.floor(target - now));
+}
+
+/**
+ * Extracts the value a resume payload should forward.
+ *
+ * A structured payload has its `value` member used when present (matching the
+ * human-approval/HITL resume shape); any other payload is forwarded as-is, and
+ * a missing payload keeps the node's original input.
+ *
+ * @param resumeData - The untrusted resume payload.
+ * @param fallback - The original node input used when no payload was supplied.
+ * @returns The value the node emits on its `value` output.
+ */
+export function graphWaitResumeValue(
+  resumeData: unknown,
+  fallback: unknown
+): unknown {
+  if (resumeData === undefined) return fallback;
+  if (
+    resumeData &&
+    typeof resumeData === "object" &&
+    Object.prototype.hasOwnProperty.call(resumeData, "value")
+  ) {
+    return (resumeData as Record<string, unknown>)["value"];
+  }
+  return resumeData;
+}
+
+/**
  * Delay utility node: pauses execution for a configured duration.
  */
 @node("core.flow.delay", {
@@ -98,23 +200,61 @@ export function waitForGraphDelay(
 @model()
 export class DelayFlowNode extends GraphNode<DelayFlowInput, DelayFlowOutput> {
   /**
-   * Waits for the configured duration, then forwards the input unchanged.
+   * Waits according to the configured `resumeOn` mode, then forwards the input.
    *
-   * The wait is clamped to {@link GRAPH_DELAY_MAX_MS} and follows the run's
-   * abort signal: a cancelled run stops waiting immediately and fails with
-   * `GRAPH_DELAY_ABORTED` instead of holding its worker until the timer
-   * fires. A missing, non-numeric, or non-positive `timeoutMs` does not wait.
+   * - `duration` waits for `timeoutMs`, clamped to {@link GRAPH_DELAY_MAX_MS}.
+   * - `date` waits until the `resumeAt` instant (no cap; the run resumes at that
+   *   time and the value is forwarded).
+   * - `webhook` registers a cooperative wait with the active backend and
+   *   forwards the `resumeData` supplied through `GraphRunService.resumeRun`
+   *   (or the original input when none was supplied). A backend that cannot
+   *   wait fails closed with `GRAPH_WAIT_RESUME_UNSUPPORTED`.
+   *
+   * Every mode follows the run's abort signal: a cancelled run stops waiting
+   * immediately and fails with `GRAPH_DELAY_ABORTED` instead of holding its
+   * worker.
    *
    * @param {GraphNodeExecutionRequest<DelayFlowInput>} request - Execution request carrying the `value` input.
-   * @param {GraphExecutionContext} context - Run-scoped context supplying the abort signal.
-   * @return {Promise<GraphExecutionValues>} The unchanged input value under `value`.
+   * @param {GraphExecutionContext} context - Run-scoped context supplying the abort signal and backend.
+   * @return {Promise<GraphExecutionValues>} The forwarded input value (or resume payload) under `value`.
+   * @throws {GraphInputError} When `resumeOn`/`resumeAt` are invalid.
+   * @throws {GraphExecutionError} `GRAPH_WAIT_RESUME_UNSUPPORTED` when a webhook wait has no capable backend.
    * @throws {GraphExecutionError} `GRAPH_DELAY_ABORTED` when the run is cancelled during the wait.
    */
   override async execute(
     request: GraphNodeExecutionRequest<DelayFlowInput>,
     context: GraphExecutionContext
   ): Promise<GraphExecutionValues> {
-    const delayMs = clampGraphDelayMs(this.timeoutMs);
+    const mode = resolveGraphWaitResumeMode(this.resumeOn);
+
+    if (mode === "webhook") {
+      const backend = context?.engine?.backend;
+      if (!backend || typeof backend.waitForResume !== "function") {
+        throw new GraphExecutionError(
+          "Wait node with resumeOn 'webhook' requires a backend that supports cooperative resume waits",
+          "GRAPH_WAIT_RESUME_UNSUPPORTED",
+          { nodeId: request.nodeId }
+        );
+      }
+      const timeoutMs = clampGraphDelayMs(this.timeoutMs);
+      const resumeData = await backend.waitForResume(
+        context.runId,
+        request.nodeId,
+        timeoutMs > 0 ? timeoutMs : undefined,
+        context.abortSignal
+      );
+      return {
+        value: graphWaitResumeValue(
+          resumeData,
+          graphDefaultInput(request.inputs)
+        ),
+      };
+    }
+
+    const delayMs =
+      mode === "date"
+        ? graphWaitUntilMs(this.resumeAt)
+        : clampGraphDelayMs(this.timeoutMs);
     if (delayMs > 0) {
       await waitForGraphDelay(delayMs, context?.abortSignal);
     }
@@ -134,7 +274,29 @@ export class DelayFlowNode extends GraphNode<DelayFlowInput, DelayFlowOutput> {
   @input({ handle: "timeoutMs", userControlled: true, type: "number" })
   timeoutMs?: number;
 
-  /** Output carrying the unchanged input value. */
+  /**
+   * How the wait resumes: `duration` (default), `date`, or `webhook`.
+   *
+   * `duration` uses `timeoutMs`; `date` uses `resumeAt`; `webhook` suspends
+   * until an external resume supplies the payload.
+   */
+  @uielement("ngx-decaf-crud-field", {
+    label: "graph.node.utility.delay.fields.resumeOn.label",
+    type: "text",
+  })
+  @input({ handle: "resumeOn", userControlled: true })
+  resumeOn?: GraphWaitResumeMode | string;
+
+  /** ISO-8601 timestamp (or epoch milliseconds) the `date` mode waits for. */
+  @uielement("ngx-decaf-crud-field", {
+    label: "graph.node.utility.delay.fields.resumeAt.label",
+    placeholder: "graph.node.utility.delay.fields.resumeAt.placeholder",
+    type: "text",
+  })
+  @input({ handle: "resumeAt", userControlled: true })
+  resumeAt?: string | number | Date;
+
+  /** Output carrying the unchanged input value (or the resume payload). */
   @required()
   @output({ handle: "value" })
   valueOut!: unknown;

@@ -14,9 +14,9 @@
  *   recompilation happens only when the document changes, never per run) →
  *   `ram` adapter by default — process-lifetime, fully rebuildable;
  * - **pins** (durable user-owned pinned node states) → `fs` adapter by
- *   default. The mastra lane itself declares pinning `NOT-SUPPORTED`
- *   (capability table), so the routed adapter is exposed for host value-store
- *   wiring only;
+ *   default, backing the same decaf `GraphPinningService` the local lane uses:
+ *   the Mastra backend reads and writes pins through this layer, so a pinned
+ *   node survives a process restart;
  * - **workflows** are NOT routed here — they persist via the as-graph adapter
  *   only (binding rule), versioned with restore.
  *
@@ -76,6 +76,10 @@ import {
   MastraEnvironment,
   type MastraPersistenceAdapterKind,
 } from "./MastraEnvironment";
+import {
+  createGraphValueRepository,
+  type GraphValueRepository,
+} from "../engine/store/GraphValueRepository";
 
 /**
  * Projects a run value into a JSON-safe form for persistence (no secret or
@@ -470,6 +474,12 @@ export interface MastraPersistence {
   replays: MastraReplayRepository;
   /** The compiled-workflow cache ledger (cache layer). */
   cache: MastraCacheRepository;
+  /**
+   * The pinned-value repository (pins layer). The Mastra backend reads and
+   * writes pins through the same {@link GraphPinningService} the local lane
+   * uses, backed by this layer's adapter so pins survive a process restart.
+   */
+  pins: GraphValueRepository;
   /** Shuts the routed adapters down (owned adapters only). */
   shutdown(): Promise<void>;
 }
@@ -578,6 +588,7 @@ export async function createMastraPersistence(
     adapters,
     replays: createMastraReplayRepository(adapters.replays),
     cache: createMastraCacheRepository(adapters.cache),
+    pins: createGraphValueRepository(adapters.pins),
     shutdown: async () => {
       for (const adapter of owned) {
         await adapter.shutdown();

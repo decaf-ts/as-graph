@@ -42,6 +42,8 @@ export * from "./responses/discord/node";
 export * from "./responses/telegram/node";
 export * from "./responses/teams/node";
 export * from "./sandbox/node";
+export * from "./workspace/node";
+export * from "./workspace/constants";
 export * from "./scorers/scorer/node";
 export * from "./scorers/scorer-selector/node";
 export * from "./skills/skill/node";

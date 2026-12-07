@@ -7,6 +7,7 @@ import type {
 import { isGraphWorkflowDocumentShape } from "./GraphWorkflowDocument";
 import type { GraphNodeInstance } from "./GraphNodeInstance";
 import type { GraphEdgeInstance } from "./GraphEdgeInstance";
+import type { GraphCanvasAnnotation } from "./GraphCanvasAnnotation";
 import type {
   GraphNodeUiState,
   GraphWorkflowUiState,
@@ -114,6 +115,16 @@ export function graphWorkflowUiOf(
   document: GraphWorkflowDocument
 ): GraphWorkflowUiState | undefined {
   return document.ui ?? undefined;
+}
+
+/**
+ * Returns the document's persisted canvas annotations (P4-13 / UI12), or an
+ * empty array when it carries none.
+ */
+export function graphWorkflowAnnotationsOf(
+  document: GraphWorkflowDocument | undefined
+): GraphCanvasAnnotation[] {
+  return [...(document?.ui?.annotations ?? [])];
 }
 
 /**

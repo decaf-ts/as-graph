@@ -42,4 +42,12 @@ if (existsSync(ENV_FILE)) {
     if (value === undefined || value === null) continue;
     if (process.env[name] === undefined) process.env[name] = String(value);
   }
+  // The live matrix hands nodes loopback/Docker-bridge endpoints, which the
+  // P6-01 F-2 egress guard blocks by default. Opt in only when this harness
+  // file exists (infra was prepared); guard-specific unit suites still delete
+  // the switch themselves. Newer harness files carry the value explicitly;
+  // this keeps a previously written file working too.
+  if (process.env.DECAF_EGRESS_ALLOW_PRIVATE_HOSTS === undefined) {
+    process.env.DECAF_EGRESS_ALLOW_PRIVATE_HOSTS = "1";
+  }
 }

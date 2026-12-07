@@ -222,6 +222,14 @@ function buildKindFixture(spec: MastraKindFixtureSpec): GraphWorkflowFixture {
 export const MASTRA_KIND_FIXTURE_SPECS: readonly MastraKindFixtureSpec[] = [
   { kind: "core.agent", hostServices: ["agent", "createAgent"], capabilities: ["agentLlmNode", "agentToolBuilders"] },
   { kind: "core.agent.subAgent", capabilities: ["agentToolBuilders"] },
+  {
+    // P2-04: the A2A node with no bound runtime/URL fails closed rather than
+    // fabricating a remote task, so the fixture pins that boundary.
+    kind: "core.agent.a2a",
+    parameters: { name: "fixture-a2a" },
+    expectedStatus: "failed",
+    capabilities: ["nodeExecutorByKind"],
+  },
   { kind: "core.agent.tool", capabilities: ["agentToolBuilders"] },
   { kind: "core.agent.toolSelector", capabilities: ["agentToolBuilders"] },
   { kind: "core.agent.hook", capabilities: ["agentToolBuilders"] },
@@ -230,10 +238,25 @@ export const MASTRA_KIND_FIXTURE_SPECS: readonly MastraKindFixtureSpec[] = [
   { kind: "core.agent.skill", capabilities: ["agentToolBuilders"] },
   { kind: "core.agent.skillSelector", capabilities: ["agentToolBuilders"] },
   { kind: "core.agent.sandbox", hostServices: ["rag"], capabilities: ["agentToolBuilders", "aiStepSurfaces"] },
+  {
+    kind: "core.agent.workspace",
+    parameters: { name: "fixture-workspace" },
+    capabilities: ["agentToolBuilders"],
+  },
   { kind: "core.agent.scorer", capabilities: ["agentToolBuilders"] },
   { kind: "core.agent.scorerSelector", capabilities: ["agentToolBuilders"] },
   { kind: "core.agent.memory", hostServices: ["createMemory"], capabilities: ["memoryStorage"] },
   { kind: "core.agent.memorySelector", hostServices: ["createMemory"], capabilities: ["memoryStorage"] },
+  {
+    kind: "core.agent.knowledge",
+    parameters: {
+      provider: "memory",
+      chunkSize: 40,
+      chunkOverlap: 8,
+      topK: 2,
+    },
+    capabilities: ["knowledgeBases"],
+  },
   { kind: "core.agent.embedding", hostServices: ["rag", "embedText"], capabilities: ["embeddings"] },
   {
     kind: "core.agent.vectorStore",
@@ -278,6 +301,14 @@ export const MASTRA_KIND_FIXTURE_SPECS: readonly MastraKindFixtureSpec[] = [
   { kind: "core.agent.response.telegram", hostServices: ["channel", "sendChannelResponse"], capabilities: ["channelResponses"], wired: { threadId: "threadId-value" } },
   { kind: "core.agent.response.teams", hostServices: ["channel", "sendChannelResponse"], capabilities: ["channelResponses"], wired: { threadId: "threadId-value" } },
   { kind: "core.agent.voice", hostServices: ["voice", "resolveVoice"], capabilities: ["voice"] },
+  {
+    // P2-05: the browser node with an unsupported provider fails closed rather
+    // than fabricating a page, so the fixture pins that boundary.
+    kind: "core.io.browser",
+    parameters: { action: "snapshot", provider: "selenium" },
+    expectedStatus: "failed",
+    capabilities: ["nodeExecutorByKind"],
+  },
 ];
 
 /** One focused workflow per Mastra-owned node kind. */

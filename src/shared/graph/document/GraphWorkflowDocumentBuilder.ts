@@ -14,6 +14,15 @@ import type { GraphErrorBoundaryConfiguration } from "./GraphErrorBoundaryConfig
 import type { GraphValueReference } from "./GraphLoopConfiguration";
 import type { GraphLoopConfiguration } from "./GraphLoopConfiguration";
 import type { GraphWorkflowUiState, GraphNodeUiState } from "./GraphWorkflowUiState";
+import {
+  type GraphCanvasAnnotation,
+  type GraphCanvasAnnotationInput,
+  type GraphCanvasAnnotationPatch,
+  graphCanvasAnnotationCloneOf,
+  graphCanvasAnnotationOf,
+  graphCanvasAnnotationPatchedOf,
+  isGraphCanvasAnnotation,
+} from "./GraphCanvasAnnotation";
 import type { GraphEdgeInstance } from "./GraphEdgeInstance";
 import type { GraphNodeInstance } from "./GraphNodeInstance";
 import {
@@ -256,6 +265,73 @@ export class GraphWorkflowDocumentBuilder {
     return this;
   }
 
+  /** Returns a copy of the document's persisted canvas annotations. */
+  getAnnotations(): GraphCanvasAnnotation[] {
+    return (this.document.ui?.annotations ?? []).map(graphCanvasAnnotationCloneOf);
+  }
+
+  /**
+   * Appends a persisted canvas annotation (P4-13 / UI12). Accepts a full
+   * annotation or the declarative numeric input (`x`/`y`/`width`/`height`), so
+   * a sticky note is authorable without the canvas — the declarative
+   * counterpart of the editor affordance.
+   *
+   * @returns the stored {@link GraphCanvasAnnotation}, including its resolved id.
+   */
+  addAnnotation(
+    annotation: GraphCanvasAnnotation | GraphCanvasAnnotationInput
+  ): GraphCanvasAnnotation {
+    const existing = this.document.ui?.annotations ?? [];
+    const used = new Set(existing.map((entry) => entry.id));
+    const next = isGraphCanvasAnnotation(annotation)
+      ? graphCanvasAnnotationCloneOf(annotation)
+      : graphCanvasAnnotationOf(annotation as GraphCanvasAnnotationInput, used);
+    if (used.has(next.id)) {
+      throw new ValidationError(
+        `Cannot add canvas annotation '${next.id}': it already exists on the document`
+      );
+    }
+    this.document.ui = {
+      ...(this.document.ui ?? {}),
+      annotations: [...existing, next],
+    };
+    return next;
+  }
+
+  /** Merges `patch` into the annotation with `annotationId`. */
+  patchAnnotation(
+    annotationId: string,
+    patch: GraphCanvasAnnotationPatch
+  ): this {
+    const existing = this.document.ui?.annotations ?? [];
+    const index = existing.findIndex((entry) => entry.id === annotationId);
+    if (index < 0) {
+      throw new ValidationError(
+        `Cannot patch canvas annotation '${annotationId}': it is not part of the document`
+      );
+    }
+    const annotations = [...existing];
+    annotations[index] = graphCanvasAnnotationPatchedOf(annotations[index], patch);
+    this.document.ui = { ...(this.document.ui ?? {}), annotations };
+    return this;
+  }
+
+  /** Removes the annotation with `annotationId`. */
+  removeAnnotation(annotationId: string): this {
+    const existing = this.document.ui?.annotations ?? [];
+    if (!existing.some((entry) => entry.id === annotationId)) {
+      throw new ValidationError(
+        `Cannot remove canvas annotation '${annotationId}': it is not part of the document`
+      );
+    }
+    const annotations = existing.filter((entry) => entry.id !== annotationId);
+    const ui: GraphWorkflowUiState = { ...(this.document.ui ?? {}) };
+    if (annotations.length) ui.annotations = annotations;
+    else delete ui.annotations;
+    this.document.ui = ui;
+    return this;
+  }
+
   /**
    * Validates the accumulated document with
    * {@link assertGraphWorkflowDocumentValid} and returns a deep-ish copy:
@@ -282,7 +358,12 @@ export class GraphWorkflowDocumentBuilder {
       document.metadata = this.document.metadata;
     }
     if (this.document.ui !== undefined) {
-      document.ui = this.document.ui;
+      document.ui = { ...this.document.ui };
+      if (this.document.ui.annotations !== undefined) {
+        document.ui.annotations = this.document.ui.annotations.map(
+          graphCanvasAnnotationCloneOf
+        );
+      }
     }
     return document;
   }
@@ -379,6 +460,7 @@ export function assertGraphWorkflowDocumentValid(
       `Edge '${edge.id}' target`
     );
   }
+  assertGraphCanvasAnnotationsValid(document.ui?.annotations);
   if (document.settings !== undefined && !isGraphJsonSafeValue(document.settings)) {
     throw new ValidationError(
       "Document settings must be JSON-safe (a map of JSON-safe values)"
@@ -399,6 +481,33 @@ export function assertGraphWorkflowDocumentValid(
 function describeDocument(document: unknown): string {
   const id = (document as Record<string, unknown>)?.["id"];
   return typeof id === "string" ? id : "<unnamed document>";
+}
+
+/**
+ * Validates the document's persisted canvas annotations (P4-13 / UI12): they
+ * must be well-formed sticky notes with unique ids.
+ *
+ * @throws {ValidationError} when an annotation is malformed or ids collide.
+ */
+function assertGraphCanvasAnnotationsValid(annotations: unknown): void {
+  if (annotations === undefined) return;
+  if (!Array.isArray(annotations)) {
+    throw new ValidationError("Document ui.annotations must be an array");
+  }
+  const ids = new Set<string>();
+  for (const annotation of annotations) {
+    if (!isGraphCanvasAnnotation(annotation)) {
+      throw new ValidationError(
+        "Document ui.annotations carries a malformed canvas annotation (requires id, type, text, finite position and positive size)"
+      );
+    }
+    if (ids.has(annotation.id)) {
+      throw new ValidationError(
+        `Canvas annotation id '${annotation.id}' is declared more than once; annotation ids must be unique`
+      );
+    }
+    ids.add(annotation.id);
+  }
 }
 
 function assertGraphNodeValid(node: GraphNodeInstance, nodeIds: Set<string>): void {

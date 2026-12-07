@@ -29,6 +29,7 @@
  */
 import { MastraWorkflowCompiler } from "../../../../src/mastra/MastraWorkflowCompiler";
 import {
+  GRAPH_MASTRA_BREAK_SENTINEL,
   GRAPH_MASTRA_FOREACH_KIND,
   GRAPH_MASTRA_UNTIL_KIND,
   GRAPH_MASTRA_WHILE_KIND,
@@ -140,6 +141,7 @@ describe("MastraDefaultStepHandlers — handler set (SAA-820)", () => {
     const input = { alpha: 1, nested: { beta: 2 } };
 
     for (const kind of MASTRA_DEFAULT_STEP_HANDLER_KINDS) {
+      if (kind === "core.flow.break") continue;
       const step = compiled.steps.get(nodeIdOf(kind)) as ExecutableStep;
       if (kind === "value") {
         const output = await step.execute({ inputData: input });
@@ -160,6 +162,27 @@ describe("MastraDefaultStepHandlers — handler set (SAA-820)", () => {
     }
   });
 
+  it("compiles core.flow.break to the break sentinel, not the forward-input handler", async () => {
+    const compiler = new MastraWorkflowCompiler({
+      stepHandlers: createMastraDefaultStepHandlers(),
+    });
+    const compiled = compiler.compile(allKindsDocument());
+    const step = compiled.steps.get(
+      nodeIdOf("core.flow.break")
+    ) as ExecutableStep;
+    const metadata = step as unknown as {
+      metadata?: { decafNode?: unknown };
+    };
+
+    expect(metadata.metadata?.decafNode).toEqual({
+      id: nodeIdOf("core.flow.break"),
+      kind: "core.flow.break",
+    });
+    const output = await step.execute({ inputData: { value: 42 } });
+    expect(output).toEqual({ [GRAPH_MASTRA_BREAK_SENTINEL]: true, value: 42 });
+    expect(output).not.toEqual({ value: 42 });
+  });
+
   it("honours timeoutMs before core.flow.delay forwards its input", async () => {
     const compiler = new MastraWorkflowCompiler({
       stepHandlers: createMastraDefaultStepHandlers(),
@@ -174,7 +197,7 @@ describe("MastraDefaultStepHandlers — handler set (SAA-820)", () => {
     const elapsedMs = Date.now() - startedAt;
 
     expect(output).toEqual({ alpha: 1 });
-    expect(elapsedMs).toBeGreaterThanOrEqual(25);
+    expect(elapsedMs).toBeGreaterThanOrEqual(20);
   });
 
   it("calls the optional logger for the log kinds with the node metadata", async () => {

@@ -31,8 +31,28 @@ import type {
 import { GraphExecutionBackendRegistry } from "../engine/execution/GraphExecutionBackendRegistry";
 import { canAccessGraphResource } from "../engine/runs/ownership";
 import { graphWorkflowOwnerOf } from "../engine/services/GraphWorkflowService";
-import type { GraphExecutionResult, GraphRunId } from "../engine/types";
+import type {
+  GraphExecutionResult,
+  GraphExecutionValues,
+  GraphNodeExecutionResult,
+  GraphRunId,
+} from "../engine/types";
 import { GraphExecutionError } from "../engine/errors/GraphExecutionError";
+import type { GraphExecutionFrame } from "../engine/execution/GraphExecutionFrame";
+import type { GraphExecutionPlan } from "../engine/planning/GraphExecutionPlan";
+import type { GraphExecutionPlanNode } from "../engine/planning/GraphExecutionPlanNode";
+import type { GraphNodeInstance } from "../shared/graph/document/GraphNodeInstance";
+import {
+  createGraphValueRepository,
+  type GraphValueRepository,
+} from "../engine/store/GraphValueRepository";
+import { GraphPinningService } from "../engine/pinning/GraphPinningService";
+import { GraphPinningPolicy } from "../engine/pinning/GraphPinningPolicy";
+import { GraphPinningDependencyResolver } from "../engine/pinning/GraphPinningDependencyResolver";
+import {
+  dehydrateGraphBinaries,
+  type GraphBinaryStore,
+} from "../engine/binary/GraphBinaryStore";
 import { graphRunDocumentFingerprint } from "../engine/runs/GraphRunFingerprint";
 import { buildGraphExecutionResult } from "../engine/execution/GraphExecutionResult";
 import type { GraphNodeExecutor } from "../engine/execution/GraphNodeExecutor";
@@ -176,6 +196,60 @@ interface MastraCatalogueEntry {
 }
 
 /**
+ * The run-scoped pinning state a compiled Mastra step consults at execution
+ * time. A step is compiled once per document revision but runs many times; the
+ * pinning context is keyed by run id and supplies that run's plan, pin store,
+ * and captured node inputs/results so the shared decaf {@link GraphPinningService}
+ * can fingerprint and reuse pinned values exactly as the local lane does.
+ */
+interface MastraPinningRunContext {
+  /** The base run id the context belongs to. */
+  runId: string;
+  /** Canonical workflow id the run executes. */
+  workflowId: string;
+  /** Canonical document the run executes. */
+  document: GraphWorkflowDocument;
+  /** The run's resolved execution plan. */
+  plan: GraphExecutionPlan;
+  /** Plan nodes keyed by id. */
+  planNodeById: Map<string, GraphExecutionPlanNode>;
+  /** Shared decaf pinning service over the routed pin store. */
+  service: GraphPinningService;
+  /** Pinning policy reading each plan node's metadata. */
+  policy: GraphPinningPolicy;
+  /** Whether this run reuses pinned values. */
+  usePinnedValues: boolean;
+  /**
+   * Whether this run is an isolated Test step (SAA-2595). A Test step is a
+   * debug-only execution: it never auto-pins its outputs, so it cannot mutate
+   * the source workflow's durable pin state.
+   */
+  testStep?: boolean;
+  /** Optional namespace partition for pin keys. */
+  namespace?: string;
+  /** Frame-bound event sink the backend reports transitions to. */
+  sink: GraphFrameAwareEventSink;
+  /** The run frame recording node results. */
+  frame: GraphExecutionFrame;
+  /** Effective inputs captured per node as its step runs. */
+  inputsByNode: Map<string, GraphExecutionValues>;
+  /** Outputs captured per node as its step runs. */
+  outputsByNode: Map<string, GraphExecutionValues>;
+  /** Ids of nodes served from a pin during this run. */
+  pinnedNodeIds: Set<string>;
+  /** Binary store holding pinned binary values, when externalised. */
+  binaryStore?: GraphBinaryStore;
+  /** The top-level run id owning the run's binaries. */
+  binaryRunId: string;
+}
+
+/** Minimal structural shape of a compiled Mastra step this backend wraps. */
+interface MastraStepLike {
+  execute?: (args: Record<string, unknown>) => unknown;
+  [key: string]: unknown;
+}
+
+/**
  * Structural check for a Decaf execution {@link Context} inside a
  * {@link MaybeContextualArg} argument list. Mirrors `@decaf-ts/core`'s own
  * `isContextLike` realm-safe duck-typing (multiple linked core builds defeat
@@ -256,6 +330,7 @@ export class MastraGraphExecutionBackend
   private persistenceInstance?: MastraPersistence;
   private persistenceOwned = false;
   private persistenceBroken = false;
+  private readonly pinRuns = new Map<string, MastraPinningRunContext>();
   private logger = Logging.for("MastraGraphExecutionBackend");
 
   constructor() {
@@ -423,8 +498,15 @@ export class MastraGraphExecutionBackend
       ...registeredStepHandlers,
     ];
     const facade = (config as { engine?: GraphExecutionEngine }).engine;
+    // Pinning is a decaf layer over Mastra: every compiled node step is wrapped
+    // so the run-scoped pin context can serve a pinned output without invoking
+    // the node, and can capture the inputs/results the shared pinning service
+    // fingerprints. The compiler stays pinning-agnostic; the backend owns the
+    // policy and the routed pin store.
     this.compiler = new MastraWorkflowCompiler({
-      stepHandlers,
+      stepHandlers: stepHandlers.map((handler) =>
+        this.pinAwareStepHandler(handler)
+      ),
       evaluateCodeCondition: async (condition, input, nodeId) =>
         evaluateMastraCodeCondition(facade, condition, input, nodeId),
     });
@@ -662,6 +744,62 @@ export class MastraGraphExecutionBackend
       ...(owner ? { owner } : {}),
     });
     this.runWorkflows.set(runId, request.document.id);
+
+    // Pinning is a decaf layer over Mastra: the run-scoped context points the
+    // compiled steps at the routed pin store and the planner's plan. When the
+    // persistence layer cannot resolve, pinning falls back to the engine's
+    // value adapter (the store the engine's pin/unpin entrypoints use).
+    const engine = (this._config as { engine?: GraphExecutionEngine } | undefined)
+      ?.engine;
+    const valueStore = frame.valueStore as
+      | { getAdapter?: () => Parameters<typeof createGraphValueRepository>[0] }
+      | undefined;
+    const frameAdapter =
+      typeof valueStore?.getAdapter === "function"
+        ? valueStore.getAdapter()
+        : undefined;
+    const pinStore =
+      (await this.pinningStore().catch(() => undefined)) ??
+      (frameAdapter ? createGraphValueRepository(frameAdapter) : undefined);
+    const pinMetadata = request.options?.metadata as
+      | Record<string, unknown>
+      | undefined;
+    // A plan-less execute is legitimate (e.g. MastraStepPerNode derives the
+    // plan internally); pinning is a plan-driven layer, so it is only built when
+    // the caller supplied a plan. The run still executes and no pinning state is
+    // recorded, matching the pre-P1-03 behaviour for plan-less callers.
+    const plan = request.plan as GraphExecutionPlan | undefined;
+    const pinningContext: MastraPinningRunContext | undefined =
+      pinStore && plan
+        ? {
+          runId,
+          workflowId: request.document.id,
+          document: request.document,
+          plan,
+          planNodeById: new Map(plan.nodes.map((node) => [node.id, node])),
+          service: new GraphPinningService(
+            pinStore,
+            new GraphPinningPolicy(),
+            new GraphPinningDependencyResolver(),
+            engine?.binaryStore
+          ),
+          policy: new GraphPinningPolicy(),
+          usePinnedValues: request.options?.usePinnedValues === true,
+          ...(pinMetadata?.["testStep"] === true ? { testStep: true } : {}),
+          ...(typeof pinMetadata?.["namespace"] === "string"
+            ? { namespace: pinMetadata["namespace"] as string }
+            : {}),
+          sink,
+          frame,
+          inputsByNode: new Map(),
+          outputsByNode: new Map(),
+          pinnedNodeIds: new Set(),
+          ...(engine?.binaryStore ? { binaryStore: engine.binaryStore } : {}),
+          binaryRunId: engine?.binaryRunIdOf(runId) ?? runId,
+        }
+      : undefined;
+    if (pinningContext) this.pinRuns.set(runId, pinningContext);
+
     const compiled = this.compiler.compile(request.document, {
       plan: request.plan,
     });
@@ -746,6 +884,7 @@ export class MastraGraphExecutionBackend
       });
     } finally {
       releaseMastraRunConcurrency(runId);
+      this.pinRuns.delete(runId);
     }
 
     // SAA-836 O1: persist a versioned replay snapshot of the terminal
@@ -781,12 +920,19 @@ export class MastraGraphExecutionBackend
     }
 
     frame.finish();
+    const pinnedNodes = pinningContext
+      ? [...pinningContext.pinnedNodeIds]
+      : [];
     return buildGraphExecutionResult(
       frame,
       request.document,
       request.inputs,
       status,
-      { backend: MASTRA_BACKEND_FLAVOUR, documentFingerprint: compiled.fingerprint }
+      {
+        backend: MASTRA_BACKEND_FLAVOUR,
+        documentFingerprint: compiled.fingerprint,
+        ...(pinnedNodes.length > 0 ? { pinned: true, pinnedNodes } : {}),
+      }
     );
   }
 
@@ -1043,6 +1189,7 @@ export class MastraGraphExecutionBackend
     this.compiler.clear();
     this.documents.clear();
     this.runWorkflows.clear();
+    this.pinRuns.clear();
     this.runtime = undefined;
     this.managementManager = undefined;
     if (this.observability) {
@@ -1095,6 +1242,236 @@ export class MastraGraphExecutionBackend
         .warn(`[mastra-persistence] routing failed; recording disabled: ${String(error)}`);
       return undefined;
     }
+  }
+
+  /**
+   * The repository backing pinned node values: the routed `pins` persistence
+   * layer (durable `fs` by default). The engine's pin/unpin entrypoints and the
+   * compiled steps share this store, so a pin written by a completed run is
+   * the one the next run reuses. Undefined when persistence routing failed; the
+   * engine then falls back to its value adapter.
+   *
+   * @returns The pin repository, when the routed persistence resolved.
+   */
+  async pinningStore(): Promise<GraphValueRepository | undefined> {
+    const persistence = await this.persistenceFor();
+    if (!persistence) return undefined;
+    const pins = (persistence as { pins?: GraphValueRepository }).pins;
+    return pins ?? createGraphValueRepository(persistence.adapters.pins);
+  }
+
+  /**
+   * Resolves the pinning context for a run id. Nested loop/sub-workflow runs
+   * carry the base run id prefixed with their own path (`<base>:<node>:...`),
+   * so an exact miss falls back to the owning base run.
+   *
+   * @param runId - The Mastra step's run id, when it exposes one.
+   * @returns The owning run's pinning context, if any.
+   */
+  private pinContextFor(
+    runId: string | undefined
+  ): MastraPinningRunContext | undefined {
+    if (!runId) return undefined;
+    const exact = this.pinRuns.get(runId);
+    if (exact) return exact;
+    for (const [baseRunId, context] of this.pinRuns) {
+      if (runId.startsWith(`${baseRunId}:`)) return context;
+    }
+    return undefined;
+  }
+
+  /**
+   * Wraps a host/engine node step handler so every compiled step participates
+   * in the decaf pinning layer. The handler's `createStep` is called at compile
+   * time; the returned step's `execute` resolves the current run's pin context
+   * at execution time, so a cached compilation still honours each run's pins.
+   *
+   * @param handler - The node-kind step handler to wrap.
+   * @returns A handler that produces pinning-aware steps.
+   */
+  private pinAwareStepHandler(
+    handler: MastraNodeStepHandler
+  ): MastraNodeStepHandler {
+    return {
+      kind: handler.kind,
+      createStep: (node: GraphNodeInstance, options) => {
+        const step = handler.createStep(node, options) as
+          | MastraStepLike
+          | undefined;
+        if (!step || typeof step.execute !== "function") return step;
+        const execute = step.execute.bind(step);
+        return {
+          ...step,
+          execute: async (args: Record<string, unknown>) => {
+            const runId =
+              typeof args?.["runId"] === "string"
+                ? (args["runId"] as string)
+                : undefined;
+            const context = this.pinContextFor(runId);
+            if (!context) return execute(args);
+            const inputData = isRecord(args?.["inputData"])
+              ? (args["inputData"] as Record<string, unknown>)
+              : {};
+            return this.executePinnedStep(
+              context,
+              node,
+              inputData,
+              async () => execute(args)
+            );
+          },
+        };
+      },
+    };
+  }
+
+  /**
+   * Runs one node step under the pinning policy: a valid pin is returned
+   * without invoking the node, otherwise the step runs and its captured inputs
+   * and outputs feed the pin store and the run frame.
+   *
+   * @param context - The run's pinning context.
+   * @param node - The document node being executed.
+   * @param inputData - The node's effective (routed) inputs.
+   * @param run - Invokes the underlying step execution.
+   * @returns The node's outputs.
+   */
+  private async executePinnedStep(
+    context: MastraPinningRunContext,
+    node: GraphNodeInstance,
+    inputData: GraphExecutionValues,
+    run: () => Promise<unknown>
+  ): Promise<unknown> {
+    const startedAt = new Date();
+    context.inputsByNode.set(node.id, { ...inputData });
+    const planNode = context.planNodeById.get(node.id);
+
+    if (
+      planNode &&
+      context.usePinnedValues &&
+      context.policy.shouldUsePinnedValue(planNode)
+    ) {
+      const dependencyFingerprints = context.service.computeDependencyFingerprints(
+        context.plan,
+        node.id,
+        (dependencyId: string) => context.inputsByNode.get(dependencyId)
+      );
+      const cached = await context.service.readPinnedValue(
+        context.workflowId,
+        planNode,
+        inputData,
+        dependencyFingerprints,
+        context.namespace
+      );
+      if (cached) {
+        let outputs = cached.outputs;
+        if (context.binaryStore) {
+          outputs = await dehydrateGraphBinaries(
+            outputs,
+            context.binaryStore,
+            context.binaryRunId
+          );
+        }
+        context.outputsByNode.set(node.id, outputs);
+        context.pinnedNodeIds.add(node.id);
+        context.frame.recordNodeResult({
+          nodeId: node.id,
+          status: GraphExecutionStatus.CACHED,
+          inputs: { ...inputData },
+          outputs,
+          startedAt,
+          finishedAt: new Date(),
+          fromCache: true,
+          pinned: true,
+          events: [],
+        });
+        await context.sink.emit({
+          type: GraphExecutionEventType.NODE_CACHE_HIT,
+          runId: context.runId,
+          workflowId: context.workflowId,
+          nodeId: node.id,
+          path: [node.id],
+          status: GraphExecutionStatus.CACHED,
+          payload: { outputs, pinned: true },
+        });
+        return outputs;
+      }
+    }
+
+    const output = await run();
+    const outputs = isRecord(output) ? output : {};
+    context.outputsByNode.set(node.id, outputs);
+    context.frame.recordNodeResult({
+      nodeId: node.id,
+      status: GraphExecutionStatus.SUCCEEDED,
+      inputs: { ...inputData },
+      outputs,
+      startedAt,
+      finishedAt: new Date(),
+      events: [],
+    });
+
+    if (
+      planNode &&
+      context.testStep !== true &&
+      context.policy.shouldAutoPin(planNode)
+    ) {
+      try {
+        await context.service.pinNode({
+          document: context.document,
+          plan: context.plan,
+          result: this.pinningResultFor(context),
+          nodeId: node.id,
+          includeDependencies:
+            context.policy.getPinningMetadata(planNode).includeDependencies,
+          ...(context.namespace !== undefined
+            ? { namespace: context.namespace }
+            : {}),
+        });
+      } catch (error) {
+        this.logger
+          ?.for({ scope: "pinning" })
+          .warn(
+            `[mastra-pinning] auto-pin of node '${node.id}' failed: ${String(error)}`
+          );
+      }
+    }
+    return output;
+  }
+
+  /**
+   * Builds the partial result the pinning service reads from while a run is
+   * still executing (auto-pin strategy): the captured per-node inputs and
+   * outputs so far.
+   *
+   * @param context - The run's pinning context.
+   * @returns A result-shaped snapshot of the run so far.
+   */
+  private pinningResultFor(
+    context: MastraPinningRunContext
+  ): GraphExecutionResult {
+    const nodeResults: Record<string, GraphNodeExecutionResult> = {};
+    for (const [nodeId, outputs] of context.outputsByNode) {
+      nodeResults[nodeId] = {
+        nodeId,
+        status: GraphExecutionStatus.SUCCEEDED,
+        inputs: context.inputsByNode.get(nodeId) ?? {},
+        outputs,
+        startedAt: new Date(),
+        events: [],
+      };
+    }
+    return {
+      runId: context.runId,
+      workflowId: context.workflowId,
+      status: GraphExecutionStatus.SUCCEEDED,
+      document: context.document,
+      inputs: {},
+      outputs: {},
+      nodeResults,
+      events: [],
+      startedAt: new Date(),
+      finishedAt: new Date(),
+    };
   }
 
   /**

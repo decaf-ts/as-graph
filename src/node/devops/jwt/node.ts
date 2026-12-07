@@ -33,6 +33,7 @@ import {
   asRecord,
   resolveNodeCredential,
 } from "../../storage/support";
+import { credentialSecret } from "../../credentials";
 
 /** Operation the node performs. */
 export type JwtOperation = "sign" | "verify" | "decode";
@@ -130,9 +131,21 @@ export class JwtNode extends GraphNode<JwtNodeInput, JwtNodeOutput> {
           true,
           "JWT"
         );
+        const signingSecret = credentialSecret(
+          secret,
+          ["secret", "token", "key", "password"],
+          "JWT"
+        );
+        if (!signingSecret) {
+          throw new GraphExecutionError(
+            "JWT node credential must contain the signing secret",
+            "GRAPH_CREDENTIAL_INVALID_FORMAT",
+            { node: "JWT" }
+          );
+        }
         const claims = claimsOf(this.claims ?? request.inputs["value"]);
         const options: JwtOptions = {
-          secret: secret as string,
+          secret: signingSecret,
           expiry: asNonEmptyString(this.expiry) ?? "1h",
         };
         const signed = await sign(claims, options);
@@ -154,10 +167,11 @@ export class JwtNode extends GraphNode<JwtNodeInput, JwtNodeOutput> {
           );
         }
         const payload = await verify(token as string, {
-          secret:
-            typeof secret === "string"
-              ? secret
-              : asNonEmptyString(secret?.["secret"]),
+          secret: credentialSecret(
+            secret,
+            ["secret", "token", "key", "password"],
+            "JWT"
+          ),
           verifyUrl,
           clockToleranceSeconds: asNumber(this.clockToleranceSeconds),
         });

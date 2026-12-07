@@ -14,6 +14,7 @@
  * sandbox evaluator, and owning engine reference).
  */
 import type { Adapter, Context, MaybeContextualArg } from "@decaf-ts/core";
+import { createHash } from "node:crypto";
 import type { GraphExecutionEngine } from "./GraphExecutionEngine";
 import type {
   GraphExecutionErrorPayload,
@@ -56,6 +57,7 @@ import type {
   GraphNodeExecutionRequest,
   GraphNodeExecutionResult,
   GraphResolvedCredentials,
+  GraphRunId,
 } from "../types";
 import type { GraphExecutionPlan } from "../planning/GraphExecutionPlan";
 import type { GraphExecutionPlanNode } from "../planning/GraphExecutionPlanNode";
@@ -86,8 +88,11 @@ import type {
   GraphBackendWorkflowSummary,
   GraphExecutionBackend,
   GraphFrameAwareEventSink,
+  GraphResumeAudit,
+  GraphResumeRequest,
 } from "./GraphExecutionBackend";
 import { GraphExecutionBackendRegistry } from "./GraphExecutionBackendRegistry";
+import { GraphWaitResumeRegistry } from "./GraphWaitResumeRegistry";
 import { graphAuthDataOf } from "../auth";
 import type { GraphAuthData } from "../auth";
 
@@ -178,6 +183,26 @@ export function mergeFanInValues(defined: unknown[]): unknown {
 }
 
 /**
+ * Serializes an untrusted resume payload for hashing/auditing.
+ *
+ * @param value - The resume payload supplied by the restore caller.
+ * @returns Its JSON serialization (`"null"` when absent).
+ * @throws {GraphExecutionError} `GRAPH_WAIT_RESUME_INVALID` when the payload
+ *   cannot be serialized (for example a circular structure).
+ */
+export function serializeResumeData(value: unknown): string {
+  try {
+    return JSON.stringify(value ?? null);
+  } catch (error) {
+    throw new GraphExecutionError(
+      "Wait resume payload must be JSON-serializable",
+      "GRAPH_WAIT_RESUME_INVALID",
+      { cause: error instanceof Error ? error.message : String(error) }
+    );
+  }
+}
+
+/**
  * Built-in reference graph execution backend. Registers itself under
  * {@link GRAPH_LOCAL_EXECUTION_BACKEND} on construction.
  */
@@ -197,6 +222,8 @@ export class LocalGraphExecutionBackend
   private codeSandboxEvaluator?: CodeSandboxEvaluator;
   private workflowStore?: GraphBackendWorkflowStore;
   private engine?: GraphExecutionEngine;
+  /** Cooperative waits backing the `resumeOn: "webhook"` Wait mode. */
+  private readonly waitResumeRegistry = new GraphWaitResumeRegistry();
 
   constructor() {
     GraphExecutionBackendRegistry.register(
@@ -218,6 +245,77 @@ export class LocalGraphExecutionBackend
     this.codeSandboxEvaluator = config.codeSandboxEvaluator;
     this.workflowStore = config.workflowStore;
     this.engine = config.engine;
+  }
+
+  /**
+   * Registers a cooperative resume wait for the `core.flow.delay` Wait node's
+   * `resumeOn: "webhook"` mode (SAA-2849 / P4-01).
+   *
+   * The waiting node's promise resolves when
+   * {@linkcode LocalGraphExecutionBackend.resume} receives the matching
+   * `resumeData` through `GraphRunService.resumeRun`, rejects with
+   * `GRAPH_WAIT_RESUME_TIMEOUT` when `timeoutMs` elapses first, and rejects with
+   * `GRAPH_DELAY_ABORTED` when the run aborts.
+   *
+   * @param runId - The run whose execution is waiting.
+   * @param step - The waiting node/step id.
+   * @param timeoutMs - Optional timeout in milliseconds.
+   * @param signal - Optional run abort signal.
+   * @returns The untrusted resume payload.
+   */
+  async waitForResume(
+    runId: GraphRunId,
+    step: string,
+    timeoutMs?: number,
+    signal?: AbortSignal
+  ): Promise<unknown> {
+    return this.waitResumeRegistry.wait(runId, step, timeoutMs, signal);
+  }
+
+  /**
+   * Resumes a local cooperative wait (SAA-2849 / P4-01).
+   *
+   * This is the local backend's SAA-196 `resume?()` extension for the Wait
+   * node. It resolves the pending wait registered by `waitForResume` with the
+   * caller's untrusted `resumeData` and returns a C18 audit record carrying a
+   * hash/size of the payload — never the raw payload. A run with no pending wait
+   * fails closed with `GRAPH_WAIT_RESUME_NOT_PENDING`.
+   *
+   * @param runId - The run to resume.
+   * @param request - The resume request (step + untrusted payload).
+   * @returns The C18 audit record for the accepted resume.
+   * @throws {GraphExecutionError} `GRAPH_WAIT_RESUME_NOT_PENDING` when no wait
+   *   matches, or `GRAPH_WAIT_RESUME_INVALID` when the payload is not serializable.
+   */
+  async resume(
+    runId: GraphRunId,
+    request: GraphResumeRequest
+  ): Promise<GraphResumeAudit> {
+    const resolved = this.waitResumeRegistry.resume(
+      runId,
+      request.step,
+      request.resumeData
+    );
+    if (!resolved) {
+      throw new GraphExecutionError(
+        `Run '${runId}' has no pending Wait resume${
+          request.step ? ` for step '${request.step}'` : ""
+        }`,
+        "GRAPH_WAIT_RESUME_NOT_PENDING",
+        { runId, ...(request.step ? { step: request.step } : {}) }
+      );
+    }
+    const serialized = serializeResumeData(resolved.resumeData);
+    return {
+      runId,
+      step: resolved.step,
+      ...(request.forEachIndex !== undefined
+        ? { forEachIndex: request.forEachIndex }
+        : {}),
+      resumeDataHash: createHash("sha256").update(serialized).digest("hex"),
+      resumeDataBytes: Buffer.byteLength(serialized, "utf8"),
+      at: new Date().toISOString(),
+    };
   }
 
   /**

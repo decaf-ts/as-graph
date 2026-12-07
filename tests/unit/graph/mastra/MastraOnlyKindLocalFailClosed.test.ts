@@ -147,6 +147,7 @@ describe("local engine fails closed on the mastra AI family (SAA-837 M1)", () =>
   // through the same `core.agent*` prefix rule — no new engine wiring needed.
   // SAA-836 M6: the channel trigger/response and voice kinds join them.
   it.each([
+    "core.agent.a2a",
     "core.agent.inputProcessor",
     "core.agent.outputProcessor",
     "core.agent.guardrail",

@@ -13,10 +13,12 @@
  * `AS_GRAPH_IT_GMAIL_ACCESS_TOKEN` (+ optional `AS_GRAPH_IT_GMAIL_USER_ID`).
  * The Email vendor is live against the Mailpit container (`AS_GRAPH_IT_SMTP_*`,
  * `AS_GRAPH_IT_MAILPIT_HTTP`) and keeps its loopback Graph-inbox contract case.
- * The IMAP dynamic-load fallback is exercised only when the optional
- * `imapflow` package is not installed in this workspace.
+ * The IMAP absent-dependency branch is forced deterministically (the optional
+ * `imapflow` package is installed for development); `serviceOrderStage3b`
+ * covers the present branch.
  */
 import { describe, it, expect, beforeAll, afterAll } from "@jest/globals";
+import { EmailService } from "@decaf-ts/integrations/comms/email";
 import { SlackNode } from "../../../../../src/node/comms/slack/node";
 import { TelegramNode } from "../../../../../src/node/comms/telegram/node";
 import { TeamsNode } from "../../../../../src/node/comms/teams/node";
@@ -38,14 +40,21 @@ import { credentialGatedIt, envValue } from "../credential-gated";
 
 jest.setTimeout(60000);
 
-const imapflowInstalled = (() => {
-  try {
-    require.resolve("imapflow");
-    return true;
-  } catch {
-    return false;
-  }
-})();
+// `imapflow` is a development/optional peer and is installed in this workspace,
+// so the production optional-import "absent" branch would never run. Substitute
+// the dynamic loader on the shared `EmailService` prototype for this suite (the
+// node path builds its own instance) so the fail-closed contract is exercised
+// deterministically; `serviceOrderStage3b` covers the present/host-required
+// branch. The prototype is restored in `afterAll`.
+const imapFlowPrototype = EmailService.prototype as unknown as {
+  importImapFlow: () => Promise<unknown>;
+};
+const realImportImapFlow = imapFlowPrototype.importImapFlow;
+imapFlowPrototype.importImapFlow = async () => {
+  const error = new Error("Cannot find module 'imapflow'");
+  (error as NodeJS.ErrnoException).code = "MODULE_NOT_FOUND";
+  throw error;
+};
 
 const SECRETS = {
   slack: "xoxb-saa1035-slack-secret",
@@ -221,6 +230,7 @@ describe("core.comms.* vendor contract (loopback stub; NOT a live-matrix claim)"
   });
 
   afterAll(async () => {
+    imapFlowPrototype.importImapFlow = realImportImapFlow;
     clearCredentials(
       "it-saa1035-SLACK",
       "it-saa1035-TELEGRAM",
@@ -567,7 +577,7 @@ describe("core.comms.* vendor contract (loopback stub; NOT a live-matrix claim)"
     expect(inbox.result).toEqual([{ id: "graph-1", subject: "hello" }]);
   });
 
-  (imapflowInstalled ? it.skip : it)(
+  it(
     "Email IMAP fails closed with the optional-dependency message when imapflow is absent",
     async () => {
     await expect(

@@ -50,6 +50,7 @@ const SORTED_CATALOGUE_KINDS = [
   "api.cred.service",
   "api.service",
   "core.agent",
+  "core.agent.a2a",
   "core.agent.chain.basic",
   "core.agent.chain.qa",
   "core.agent.chain.summarization",
@@ -61,6 +62,7 @@ const SORTED_CATALOGUE_KINDS = [
   "core.agent.hook",
   "core.agent.informationExtractor",
   "core.agent.inputProcessor",
+  "core.agent.knowledge",
   "core.agent.langchainCode",
   "core.agent.memory",
   "core.agent.memorySelector",
@@ -88,6 +90,7 @@ const SORTED_CATALOGUE_KINDS = [
   "core.agent.trigger.telegram",
   "core.agent.vectorStore",
   "core.agent.voice",
+  "core.agent.workspace",
   "core.comms.discord",
   "core.comms.emailSend",
   "core.comms.gmail",
@@ -113,9 +116,12 @@ const SORTED_CATALOGUE_KINDS = [
   "core.devops.crypto",
   "core.devops.executeCommand",
   "core.devops.ftp",
+  "core.devops.git",
   "core.devops.github",
   "core.devops.gitlab",
   "core.devops.jwt",
+  "core.devops.ssh",
+  "core.devops.totp",
   "core.flow.break",
   "core.flow.delay",
   "core.flow.errorBoundary",
@@ -123,8 +129,11 @@ const SORTED_CATALOGUE_KINDS = [
   "core.flow.humanApproval",
   "core.flow.if",
   "core.flow.log",
+  "core.flow.stopAndError",
   "core.flow.switch",
   "core.io.airtable",
+  "core.io.browser",
+  "core.io.compression",
   "core.io.confluence",
   "core.io.convertToFile",
   "core.io.extractFromFile",
@@ -147,6 +156,7 @@ const SORTED_CATALOGUE_KINDS = [
   "core.io.spreadsheetFile",
   "core.io.writeBinaryFile",
   "core.io.xml",
+  "core.loop.batches",
   "core.loop.foreach",
   "core.loop.until",
   "core.loop.while",
@@ -163,16 +173,21 @@ const SORTED_CATALOGUE_KINDS = [
   "core.trigger.error",
   "core.trigger.event",
   "core.trigger.executeWorkflow",
+  "core.trigger.file",
   "core.trigger.form",
+  "core.trigger.ical",
+  "core.trigger.imap",
   "core.trigger.manual",
   "core.trigger.postgres",
   "core.trigger.rabbitmq",
   "core.trigger.redis",
+  "core.trigger.rss",
   "core.trigger.schedule",
   "core.trigger.sse",
   "core.trigger.webhook",
   "core.trigger.workflow",
   "core.utility.code",
+  "core.utility.debug",
   "core.utility.log",
   "core.utility.map",
   "result",
@@ -705,4 +720,76 @@ describe("GraphNodeCatalogueController (unit)", () => {
     ]);
   });
 
+});
+
+// ==== SAA-2977 F-3 regression: owner-less request context =================
+// A request context that exists but carries no resolved user must be rejected
+// with a 401 on every catalogue route (the pre-existing tests only cover a
+// *missing* context); a context with a resolved owner must be served.
+describe("GraphNodeCatalogueController owner-less context regression (SAA-2977)", () => {
+  const CATALOGUE_ROUTES = [
+    { method: "get", path: "/graph/node-types" },
+    { method: "get", path: "/graph/node-types/core.trigger.manual" },
+    { method: "get", path: "/graph/node-types/core.trigger.manual/icon" },
+    { method: "post", path: "/graph/node-types/core.trigger.manual/resolve" },
+    { method: "post", path: "/graph/node-types/api.service/methods/api.lookup" },
+  ] as const;
+
+  let anonymousContextApp: INestApplication;
+  let authenticatedOwnerApp: INestApplication;
+
+  beforeAll(async () => {
+    // A request context that exists but has no resolved user must be rejected.
+    const anonymous = await bootstrapController({}, { cache: {} });
+    anonymousContextApp = anonymous.app;
+    // A resolved owner is a positively verified principal: the F-1 graph auth
+    // gate (SAA-2971) only admits a context the middleware marked `verified`,
+    // so the authenticated fixture carries both the user and the verify marker.
+    const owner = await bootstrapController(
+      {},
+      { cache: { user: "alice", verified: true } }
+    );
+    authenticatedOwnerApp = owner.app;
+  }, 20000);
+
+  afterAll(async () => {
+    for (const app of [anonymousContextApp, authenticatedOwnerApp]) {
+      try {
+        await app.close();
+      } catch {
+        // already closed
+      }
+    }
+  }, 20000);
+
+  async function callRoute(
+    app: INestApplication,
+    route: (typeof CATALOGUE_ROUTES)[number]
+  ): Promise<TestResponse> {
+    const server = app.getHttpServer();
+    const res =
+      route.method === "get"
+        ? await request(server).get(route.path)
+        : await request(server).post(route.path).send({});
+    return res as unknown as TestResponse;
+  }
+
+  it("rejects an existing request context without a resolved user with a 401 on every catalogue route", async () => {
+    for (const route of CATALOGUE_ROUTES) {
+      const res = await callRoute(anonymousContextApp, route);
+      expect({ route: route.path, status: res.status }).toEqual({
+        route: route.path,
+        status: 401,
+      });
+      expect(resMessage(res)).toContain("requires an authenticated user");
+    }
+  });
+
+  it("serves every catalogue route when the request context carries a resolved owner", async () => {
+    for (const route of CATALOGUE_ROUTES) {
+      const res = await callRoute(authenticatedOwnerApp, route);
+      expect(res.status).toBeGreaterThanOrEqual(200);
+      expect(res.status).toBeLessThan(300);
+    }
+  });
 });

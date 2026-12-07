@@ -148,4 +148,60 @@ describe("core.devops.jwt (real JWT sign/verify/decode)", () => {
       runNode(JwtNode, kind, { operation: "decode" })
     ).rejects.toMatchObject({ graphCode: "GRAPH_JWT_TOKEN_REQUIRED" });
   });
+
+  it("signs with a structured credential record's secret field (SAA-2808)", async () => {
+    const structuredEnv = "it-saa2834-JWT-STRUCT";
+    const plainEnv = "it-saa2834-JWT-PLAIN";
+    const structuredSecret = "saa2834-jwt-structured-secret";
+    setCredential(structuredEnv, { secret: structuredSecret });
+    // A separate bare-string credential holding the same value proves the token
+    // was signed with the record's `secret` field, not `"[object Object]"`
+    // (the pre-fix SAA-2808 bug).
+    setCredential(plainEnv, structuredSecret);
+    try {
+      const signed = await runNode(
+        JwtNode,
+        kind,
+        { operation: "sign", claims, expiry: "1h" },
+        {},
+        credential(structuredEnv, "jwt")
+      );
+      expect(String(signed.token).split(".")).toHaveLength(3);
+
+      const verified = await runNode(
+        JwtNode,
+        kind,
+        { operation: "verify", token: signed.token },
+        {},
+        credential(plainEnv, "jwt")
+      );
+      expect(verified.payload).toMatchObject(claims);
+
+      const decoded = await runNode(JwtNode, kind, {
+        operation: "decode",
+        token: signed.token,
+      });
+      expect(decoded.payload).toMatchObject(claims);
+    } finally {
+      clearCredentials(structuredEnv, plainEnv);
+    }
+  });
+
+  it("fails closed when a structured credential has no secret field (SAA-2808)", async () => {
+    const badEnv = "it-saa2834-JWT-BAD";
+    setCredential(badEnv, { apiKey: "not-a-secret-field", username: "user" });
+    try {
+      await expect(
+        runNode(
+          JwtNode,
+          kind,
+          { operation: "sign", claims },
+          {},
+          credential(badEnv, "jwt")
+        )
+      ).rejects.toMatchObject({ graphCode: "GRAPH_CREDENTIAL_INVALID_FORMAT" });
+    } finally {
+      clearCredentials(badEnv);
+    }
+  });
 });

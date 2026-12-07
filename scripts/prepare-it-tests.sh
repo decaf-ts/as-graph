@@ -257,6 +257,11 @@ const { writeFileSync } = require("node:fs");
 const [file, host, dagsterUrl, migrationsOk] = process.argv.slice(2);
 const env = {
   AS_GRAPH_IT_HOST: host,
+  // The live node suites deliberately talk to loopback/Docker-bridge services
+  // (the local HTTP stubs, Mailpit, fake-gcs, MinIO, Dagster). The P6-01 F-2
+  // egress guard blocks private destinations by default, so the harness opts
+  // in for these suites instead of weakening the guard.
+  DECAF_EGRESS_ALLOW_PRIVATE_HOSTS: "1",
   // RLS credential suites (as-graph's own decaf-pg service).
   DECAF_PG_URL: `postgresql://decaf:decaf-integration@${host}:55436/decaf_integration`,
   SAA1032_SERVICE_HOST: host,

@@ -15,3 +15,4 @@ export * from "./GraphExecutionEngine";
 export * from "./CodeSandboxEvaluator";
 export * from "./IsolatedVmCodeSandboxEvaluator";
 export * from "./GraphWebhookResponseRegistry";
+export * from "./GraphWaitResumeRegistry";

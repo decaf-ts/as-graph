@@ -110,6 +110,29 @@ function joinDocument(): GraphWorkflowDocument {
   };
 }
 
+function modeDocument(
+  left: unknown,
+  right: unknown,
+  parameters: Record<string, unknown>
+): GraphWorkflowDocument {
+  return {
+    id: "wf-merge-mode",
+    name: "wf-merge-mode",
+    inputs: [],
+    outputs: [documentPort("result")],
+    nodes: [
+      documentNode("left", "test.source", { value: left }),
+      documentNode("right", "test.source", { value: right }),
+      documentNode("merge", "core.data.merge", parameters),
+    ],
+    edges: [
+      documentEdge("e-left", ["node", "left", "out"], ["node", "merge", "input"]),
+      documentEdge("e-right", ["node", "right", "out"], ["node", "merge", "input2"]),
+      documentEdge("e-out", ["node", "merge", "result"], ["workflow", "result"]),
+    ],
+  };
+}
+
 describe("core.data.merge planner layering", () => {
   it("joins both inputs in the layer after both producers", async () => {
     const { engine, catalogue } = await bootMergeEngine();
@@ -162,6 +185,127 @@ describe("core.data.merge planner layering", () => {
         { id: 3, right: "y" },
       ],
     });
+  });
+});
+
+describe("core.data.merge mode execution through the engine", () => {
+  const keyLeft = [
+    { id: 1, left: "a" },
+    { id: 2, left: "b" },
+  ];
+  const keyRight = [
+    { id: 2, right: "x" },
+    { id: 3, right: "y" },
+  ];
+
+  async function runMode(
+    left: unknown,
+    right: unknown,
+    parameters: Record<string, unknown>
+  ): Promise<GraphExecutionValues> {
+    const { engine, catalogue } = await bootMergeEngine();
+    await registerBuiltInGraphNodes(catalogue);
+    const result = await engine.execute(modeDocument(left, right, parameters), {});
+    expect(result.status).toBe("succeeded");
+    return result.outputs;
+  }
+
+  it("runs mergeByKey through the engine", async () => {
+    const inner = await runMode(keyLeft, keyRight, {
+      mode: "mergeByKey",
+      joinField: "id",
+      joinMode: "inner",
+    });
+    expect(inner.result).toEqual([{ id: 2, left: "b", right: "x" }]);
+
+    const outer = await runMode(keyLeft, keyRight, {
+      mode: "mergeByKey",
+      joinField: "id",
+      joinMode: "outer",
+    });
+    expect(outer.result).toEqual([
+      { id: 1, left: "a" },
+      { id: 2, left: "b", right: "x" },
+      { id: 3, right: "y" },
+    ]);
+  });
+
+  it("runs mergeByIndex through the engine", async () => {
+    const outputs = await runMode(
+      [{ a: 1 }, { a: 2 }],
+      [{ b: 1 }, { b: 2 }],
+      { mode: "mergeByIndex", joinMode: "inner" }
+    );
+    expect(outputs.result).toEqual([
+      { a: 1, b: 1 },
+      { a: 2, b: 2 },
+    ]);
+  });
+
+  it("runs multiplex through the engine with a left-major cartesian product", async () => {
+    const outputs = await runMode(
+      [{ a: 1 }, { a: 2 }],
+      [{ b: 1 }, { b: 2 }],
+      { mode: "multiplex" }
+    );
+    expect(outputs.result).toEqual([
+      { a: 1, b: 1 },
+      { a: 1, b: 2 },
+      { a: 2, b: 1 },
+      { a: 2, b: 2 },
+    ]);
+  });
+
+  it("runs combine + combineBy:'all' as multiplex through the engine", async () => {
+    const outputs = await runMode(
+      [{ a: 1 }, { a: 2 }],
+      [{ b: 1 }, { b: 2 }],
+      { mode: "combine", combineBy: "all" }
+    );
+    expect(outputs.result).toEqual([
+      { a: 1, b: 1 },
+      { a: 1, b: 2 },
+      { a: 2, b: 1 },
+      { a: 2, b: 2 },
+    ]);
+  });
+
+  it("runs chooseBranch through the engine for every joinMode", async () => {
+    expect(
+      (
+        await runMode([1, 2], [3], {
+          mode: "chooseBranch",
+          joinMode: "left",
+        })
+      ).result
+    ).toEqual([1, 2]);
+
+    expect(
+      (
+        await runMode([1, 2], [3], {
+          mode: "chooseBranch",
+          joinMode: "right",
+        })
+      ).result
+    ).toEqual([3]);
+
+    expect(
+      (
+        await runMode([1, 2], [3], {
+          mode: "chooseBranch",
+          joinMode: "inner",
+        })
+      ).result
+    ).toEqual([{}]);
+
+    expect(
+      (
+        await runMode([1, 2], [3], {
+          mode: "chooseBranch",
+          joinMode: "outer",
+        })
+      ).result
+    ).toEqual([1, 2, 3]);
   });
 });
 

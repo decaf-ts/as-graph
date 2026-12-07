@@ -62,7 +62,8 @@ describe("Mastra capabilities (SAA-307 item 4)", () => {
       );
     }
     expect(mastraCapabilityOf("parallel")?.verdict).toBe("SUPPORTED");
-    expect(mastraCapabilityOf("pinning")?.verdict).toBe("NOT-SUPPORTED");
+    // SAA-2616 P1-03: pinning is now served by the shared decaf pinning layer.
+    expect(mastraCapabilityOf("pinning")?.verdict).toBe("SUPPORTED");
     expect(mastraCapabilityOf("workflowList")?.verdict).toBe("SUPPORTED");
     expect(mastraCapabilityOf("workflowLookup")?.verdict).toBe("SUPPORTED");
     expect(mastraCapabilityOf("suspendResume")?.verdict).toBe("EXTENSION-POINT");

@@ -27,10 +27,16 @@ import {
 } from "../support";
 
 /** How the two inputs are combined. */
-export type MergeMode = "append" | "combine";
+export type MergeMode =
+  | "append"
+  | "combine"
+  | "mergeByKey"
+  | "mergeByIndex"
+  | "chooseBranch"
+  | "multiplex";
 
 /** Combine strategy in `combine` mode. */
-export type MergeCombineBy = "position" | "fields";
+export type MergeCombineBy = "position" | "fields" | "all";
 
 /** Which unmatched items survive the join. */
 export type MergeJoinMode = "inner" | "left" | "right" | "outer";
@@ -115,16 +121,39 @@ export class MergeNode extends GraphNode<MergeNodeInput, MergeNodeOutput> {
     const left = asGraphDataArray(request.inputs["input"]);
     const right = asGraphDataArray(request.inputs["input2"]);
 
-    if (this.mode === "append") {
-      return { result: [...left, ...right] };
+    switch (this.mode) {
+      case "append":
+        return { result: [...left, ...right] };
+      case "chooseBranch":
+        return { result: this.chooseBranch(left, right) };
+      case "multiplex":
+        return { result: this.multiplex(left, right) };
+      case "mergeByKey":
+        return { result: this.mergeByFields(left, right) };
+      case "mergeByIndex":
+        return { result: this.mergeByPosition(left, right) };
+      case "combine":
+      default:
+        break;
     }
 
+    if (this.combineBy === "all") {
+      return { result: this.multiplex(left, right) };
+    }
     if (this.combineBy === "fields") {
-      return {
-        result: this.mergeByFields(left, right),
-      };
+      return { result: this.mergeByFields(left, right) };
     }
+    return { result: this.mergeByPosition(left, right) };
+  }
 
+  private pairItems(left: unknown, right: unknown): unknown {
+    if (isGraphDataRecord(left) && isGraphDataRecord(right)) {
+      return mergeRecords(left, right, this.clashHandling);
+    }
+    return [left, right];
+  }
+
+  private mergeByPosition(left: unknown[], right: unknown[]): unknown[] {
     const length = Math.max(left.length, right.length);
     const result: unknown[] = [];
     for (let index = 0; index < length; index++) {
@@ -138,15 +167,33 @@ export class MergeNode extends GraphNode<MergeNodeInput, MergeNodeOutput> {
         result.push(left[index]);
         continue;
       }
-      const leftItem = left[index];
-      const rightItem = right[index];
-      if (isGraphDataRecord(leftItem) && isGraphDataRecord(rightItem)) {
-        result.push(mergeRecords(leftItem, rightItem, this.clashHandling));
-      } else {
-        result.push([leftItem, rightItem]);
+      result.push(this.pairItems(left[index], right[index]));
+    }
+    return result;
+  }
+
+  private multiplex(left: unknown[], right: unknown[]): unknown[] {
+    const result: unknown[] = [];
+    for (const leftItem of left) {
+      for (const rightItem of right) {
+        result.push(this.pairItems(leftItem, rightItem));
       }
     }
-    return { result };
+    return result;
+  }
+
+  private chooseBranch(left: unknown[], right: unknown[]): unknown[] {
+    switch (this.joinMode) {
+      case "left":
+        return [...left];
+      case "right":
+        return [...right];
+      case "outer":
+        return [...left, ...right];
+      case "inner":
+      default:
+        return [{}];
+    }
   }
 
   /**
@@ -219,7 +266,15 @@ export class MergeNode extends GraphNode<MergeNodeInput, MergeNodeOutput> {
   @input({ handle: "input2" })
   input2?: unknown;
 
-  @option(["append", "combine"])
+  /** Merge strategy; defaults to `append`. */
+  @option([
+    "append",
+    "combine",
+    "mergeByKey",
+    "mergeByIndex",
+    "chooseBranch",
+    "multiplex",
+  ])
   @uielement("ngx-decaf-crud-field", {
     label: "graph.node.data.merge.fields.mode.label",
     type: "select",
@@ -227,7 +282,8 @@ export class MergeNode extends GraphNode<MergeNodeInput, MergeNodeOutput> {
   @input({ handle: "mode", userControlled: true })
   mode: MergeMode = "append";
 
-  @option(["position", "fields"])
+  /** How `combine` joins values; defaults to `position`. */
+  @option(["position", "fields", "all"])
   @uielement("ngx-decaf-crud-field", {
     label: "graph.node.data.merge.fields.combineBy.label",
     type: "select",

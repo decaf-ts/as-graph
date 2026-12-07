@@ -1,0 +1,217 @@
+name: "Live Vendor Matrix (as-graph)"
+
+# P4-08 / 08 §8.4 / D2 — credential-gated LIVE vendor matrix with an explicit
+# stub-vs-live label and a report artifact.
+#
+# Two lanes, and neither one may be silently green:
+#   [stub]  Runs on every pull request and on a manual dispatch without the live
+#           switch. No live vendor suite is executed; the report records every
+#           vendor as an explicit SKIP-with-reason. A stub report is NOT proof of
+#           live vendor behaviour.
+#   [live]  Runs only when `AS_GRAPH_LIVE_CREDENTIALS` (repo variable) or the
+#           `live_credentials` dispatch input is `true` AND at least one vendor
+#           has its complete credential set. The gate job fails hard when live is
+#           requested with zero prepared vendors — an all-skip live pass is
+#           refused. Each prepared suite runs the real credential-gated tests and
+#           the report records pass/fail per suite.
+#
+# The vendor → required-environment-variable map is `.github/scripts/live-vendor-matrix.meta.json`.
+# The gate/report logic is unit-tested by `node --test .github/scripts/live-vendor-matrix.test.mjs`.
+# Credential values are never read, printed, stored, or uploaded: only presence.
+#
+# OD12: single working tree — this workflow does not commit, branch, or release.
+
+on:
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+    inputs:
+      live_credentials:
+        description: "Run the credential-gated LIVE vendor matrix. Requires the live secrets to be configured."
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Weekly live attempt. Only actually runs live when the repo variable is true
+    # and credentials are configured; otherwise it produces an explicit stub report.
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-vendor-matrix-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "24"
+  AS_GRAPH_LIVE_CREDENTIALS: ${{ vars.AS_GRAPH_LIVE_CREDENTIALS }}
+  AS_GRAPH_LIVE_CREDENTIALS_DISPATCH: ${{ inputs.live_credentials }}
+
+jobs:
+  # Data-only gate. Reads credential presence (never values), resolves the lane,
+  # and refuses a LIVE run that has no prepared vendor. It writes a gate record
+  # even when it fails so the skipped-with-reason is inspectable.
+  gate:
+    name: "live credential gate"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.gate.outputs.mode }}
+      live: ${{ steps.gate.outputs.live }}
+      prepared_vendors: ${{ steps.gate.outputs.prepared_vendors }}
+      reason: ${{ steps.gate.outputs.reason }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Evaluate credential gate (presence only, no values)
+        id: gate
+        env:
+          # Pull requests — including forks — are always stub: a run must never
+          # depend on secrets a PR cannot be trusted with. Live runs come from a
+          # manual dispatch or the weekly trusted schedule.
+          GATE_MODE: ${{ github.event_name == 'pull_request' && 'stub' || 'auto' }}
+          # Required live vendor credentials. Presence enables a vendor; the
+          # script never reads the value.
+          AS_GRAPH_IT_SLACK_BOT_TOKEN: ${{ secrets.AS_GRAPH_IT_SLACK_BOT_TOKEN }}
+          AS_GRAPH_IT_TELEGRAM_BOT_TOKEN: ${{ secrets.AS_GRAPH_IT_TELEGRAM_BOT_TOKEN }}
+          AS_GRAPH_IT_TEAMS_WEBHOOK_URL: ${{ secrets.AS_GRAPH_IT_TEAMS_WEBHOOK_URL }}
+          AS_GRAPH_IT_GMAIL_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_GMAIL_ACCESS_TOKEN }}
+          AS_GRAPH_IT_GMAIL_USER_ID: ${{ secrets.AS_GRAPH_IT_GMAIL_USER_ID }}
+          AS_GRAPH_IT_GOOGLE_SHEETS_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_GOOGLE_SHEETS_ACCESS_TOKEN }}
+          AS_GRAPH_IT_GOOGLE_SHEETS_SPREADSHEET_ID: ${{ secrets.AS_GRAPH_IT_GOOGLE_SHEETS_SPREADSHEET_ID }}
+          AS_GRAPH_IT_GOOGLE_SHEETS_RANGE: ${{ secrets.AS_GRAPH_IT_GOOGLE_SHEETS_RANGE }}
+          AS_GRAPH_IT_AIRTABLE_TOKEN: ${{ secrets.AS_GRAPH_IT_AIRTABLE_TOKEN }}
+          AS_GRAPH_IT_AIRTABLE_BASE_ID: ${{ secrets.AS_GRAPH_IT_AIRTABLE_BASE_ID }}
+          AS_GRAPH_IT_AIRTABLE_TABLE: ${{ secrets.AS_GRAPH_IT_AIRTABLE_TABLE }}
+          AS_GRAPH_IT_GITHUB_TOKEN: ${{ secrets.AS_GRAPH_IT_GITHUB_TOKEN }}
+          AS_GRAPH_IT_GITHUB_REPO: ${{ secrets.AS_GRAPH_IT_GITHUB_REPO }}
+          AS_GRAPH_IT_GITLAB_TOKEN: ${{ secrets.AS_GRAPH_IT_GITLAB_TOKEN }}
+          AS_GRAPH_IT_GITLAB_URL: ${{ secrets.AS_GRAPH_IT_GITLAB_URL }}
+          AS_GRAPH_IT_GITLAB_PROJECT: ${{ secrets.AS_GRAPH_IT_GITLAB_PROJECT }}
+          AS_GRAPH_IT_DISCORD_BOT_TOKEN: ${{ secrets.AS_GRAPH_IT_DISCORD_BOT_TOKEN }}
+          AS_GRAPH_IT_DISCORD_CHANNEL_ID: ${{ secrets.AS_GRAPH_IT_DISCORD_CHANNEL_ID }}
+          AS_GRAPH_IT_WHATSAPP_TOKEN: ${{ secrets.AS_GRAPH_IT_WHATSAPP_TOKEN }}
+          AS_GRAPH_IT_WHATSAPP_PHONE_NUMBER_ID: ${{ secrets.AS_GRAPH_IT_WHATSAPP_PHONE_NUMBER_ID }}
+          AS_GRAPH_IT_WHATSAPP_MEDIA_ID: ${{ secrets.AS_GRAPH_IT_WHATSAPP_MEDIA_ID }}
+          AS_GRAPH_IT_OUTLOOK_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_OUTLOOK_ACCESS_TOKEN }}
+          AS_GRAPH_IT_EXCEL_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_EXCEL_ACCESS_TOKEN }}
+          AS_GRAPH_IT_EXCEL_ITEM_ID: ${{ secrets.AS_GRAPH_IT_EXCEL_ITEM_ID }}
+          AS_GRAPH_IT_CONFLUENCE_BASE_URL: ${{ secrets.AS_GRAPH_IT_CONFLUENCE_BASE_URL }}
+          AS_GRAPH_IT_CONFLUENCE_TOKEN: ${{ secrets.AS_GRAPH_IT_CONFLUENCE_TOKEN }}
+          AS_GRAPH_IT_CONFLUENCE_USERNAME: ${{ secrets.AS_GRAPH_IT_CONFLUENCE_USERNAME }}
+          AS_GRAPH_IT_JIRA_BASE_URL: ${{ secrets.AS_GRAPH_IT_JIRA_BASE_URL }}
+          AS_GRAPH_IT_JIRA_TOKEN: ${{ secrets.AS_GRAPH_IT_JIRA_TOKEN }}
+          AS_GRAPH_IT_JIRA_USERNAME: ${{ secrets.AS_GRAPH_IT_JIRA_USERNAME }}
+          AS_GRAPH_IT_GOOGLE_DOCS_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_GOOGLE_DOCS_ACCESS_TOKEN }}
+          AS_GRAPH_IT_GOOGLE_DOCS_DOCUMENT_ID: ${{ secrets.AS_GRAPH_IT_GOOGLE_DOCS_DOCUMENT_ID }}
+          AS_GRAPH_IT_SHAREPOINT_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_SHAREPOINT_ACCESS_TOKEN }}
+          AS_GRAPH_IT_GOOGLE_CALENDAR_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_GOOGLE_CALENDAR_ACCESS_TOKEN }}
+        run: node .github/scripts/live-vendor-matrix.mjs gate --mode "${GATE_MODE}" --output .github/live-vendor-matrix-report/gate
+      - name: Upload gate record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-vendor-matrix-gate
+          path: .github/live-vendor-matrix-report/gate
+          if-no-files-found: error
+          retention-days: 14
+
+  # Stub lane. Runs on PRs and non-live dispatches. Produces the explicit
+  # skipped-with-reason report artifact; no vendor credentials are referenced.
+  stub-report:
+    name: "vendor matrix report [stub]"
+    needs: gate
+    if: needs.gate.outputs.live != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Set up Node.js and install dependencies
+        uses: decaf-ts/reusable-actions/actions/node-setup@master
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Unit-test the gate/report tool
+        run: node --test .github/scripts/live-vendor-matrix.test.mjs
+      - name: Generate stub report (explicit skipped-with-reason)
+        env:
+          AS_GRAPH_CI_MODE: stub
+        run: node .github/scripts/live-vendor-matrix.mjs report --mode stub --output .github/live-vendor-matrix-report/report
+      - name: Upload stub report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-vendor-matrix-report-stub
+          path: .github/live-vendor-matrix-report/report
+          if-no-files-found: error
+          retention-days: 30
+
+  # Live lane. Runs only with the gate on and at least one prepared vendor.
+  # Credentials are injected only into this job; the stub lane never sees them.
+  live-report:
+    name: "vendor matrix report [live]"
+    needs: gate
+    if: needs.gate.outputs.live == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      AS_GRAPH_CI_MODE: live
+      AS_GRAPH_IT_SLACK_BOT_TOKEN: ${{ secrets.AS_GRAPH_IT_SLACK_BOT_TOKEN }}
+      AS_GRAPH_IT_TELEGRAM_BOT_TOKEN: ${{ secrets.AS_GRAPH_IT_TELEGRAM_BOT_TOKEN }}
+      AS_GRAPH_IT_TEAMS_WEBHOOK_URL: ${{ secrets.AS_GRAPH_IT_TEAMS_WEBHOOK_URL }}
+      AS_GRAPH_IT_GMAIL_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_GMAIL_ACCESS_TOKEN }}
+      AS_GRAPH_IT_GMAIL_USER_ID: ${{ secrets.AS_GRAPH_IT_GMAIL_USER_ID }}
+      AS_GRAPH_IT_GOOGLE_SHEETS_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_GOOGLE_SHEETS_ACCESS_TOKEN }}
+      AS_GRAPH_IT_GOOGLE_SHEETS_SPREADSHEET_ID: ${{ secrets.AS_GRAPH_IT_GOOGLE_SHEETS_SPREADSHEET_ID }}
+      AS_GRAPH_IT_GOOGLE_SHEETS_RANGE: ${{ secrets.AS_GRAPH_IT_GOOGLE_SHEETS_RANGE }}
+      AS_GRAPH_IT_AIRTABLE_TOKEN: ${{ secrets.AS_GRAPH_IT_AIRTABLE_TOKEN }}
+      AS_GRAPH_IT_AIRTABLE_BASE_ID: ${{ secrets.AS_GRAPH_IT_AIRTABLE_BASE_ID }}
+      AS_GRAPH_IT_AIRTABLE_TABLE: ${{ secrets.AS_GRAPH_IT_AIRTABLE_TABLE }}
+      AS_GRAPH_IT_GITHUB_TOKEN: ${{ secrets.AS_GRAPH_IT_GITHUB_TOKEN }}
+      AS_GRAPH_IT_GITHUB_REPO: ${{ secrets.AS_GRAPH_IT_GITHUB_REPO }}
+      AS_GRAPH_IT_GITLAB_TOKEN: ${{ secrets.AS_GRAPH_IT_GITLAB_TOKEN }}
+      AS_GRAPH_IT_GITLAB_URL: ${{ secrets.AS_GRAPH_IT_GITLAB_URL }}
+      AS_GRAPH_IT_GITLAB_PROJECT: ${{ secrets.AS_GRAPH_IT_GITLAB_PROJECT }}
+      AS_GRAPH_IT_DISCORD_BOT_TOKEN: ${{ secrets.AS_GRAPH_IT_DISCORD_BOT_TOKEN }}
+      AS_GRAPH_IT_DISCORD_CHANNEL_ID: ${{ secrets.AS_GRAPH_IT_DISCORD_CHANNEL_ID }}
+      AS_GRAPH_IT_WHATSAPP_TOKEN: ${{ secrets.AS_GRAPH_IT_WHATSAPP_TOKEN }}
+      AS_GRAPH_IT_WHATSAPP_PHONE_NUMBER_ID: ${{ secrets.AS_GRAPH_IT_WHATSAPP_PHONE_NUMBER_ID }}
+      AS_GRAPH_IT_WHATSAPP_MEDIA_ID: ${{ secrets.AS_GRAPH_IT_WHATSAPP_MEDIA_ID }}
+      AS_GRAPH_IT_OUTLOOK_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_OUTLOOK_ACCESS_TOKEN }}
+      AS_GRAPH_IT_EXCEL_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_EXCEL_ACCESS_TOKEN }}
+      AS_GRAPH_IT_EXCEL_ITEM_ID: ${{ secrets.AS_GRAPH_IT_EXCEL_ITEM_ID }}
+      AS_GRAPH_IT_CONFLUENCE_BASE_URL: ${{ secrets.AS_GRAPH_IT_CONFLUENCE_BASE_URL }}
+      AS_GRAPH_IT_CONFLUENCE_TOKEN: ${{ secrets.AS_GRAPH_IT_CONFLUENCE_TOKEN }}
+      AS_GRAPH_IT_CONFLUENCE_USERNAME: ${{ secrets.AS_GRAPH_IT_CONFLUENCE_USERNAME }}
+      AS_GRAPH_IT_JIRA_BASE_URL: ${{ secrets.AS_GRAPH_IT_JIRA_BASE_URL }}
+      AS_GRAPH_IT_JIRA_TOKEN: ${{ secrets.AS_GRAPH_IT_JIRA_TOKEN }}
+      AS_GRAPH_IT_JIRA_USERNAME: ${{ secrets.AS_GRAPH_IT_JIRA_USERNAME }}
+      AS_GRAPH_IT_GOOGLE_DOCS_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_GOOGLE_DOCS_ACCESS_TOKEN }}
+      AS_GRAPH_IT_GOOGLE_DOCS_DOCUMENT_ID: ${{ secrets.AS_GRAPH_IT_GOOGLE_DOCS_DOCUMENT_ID }}
+      AS_GRAPH_IT_SHAREPOINT_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_SHAREPOINT_ACCESS_TOKEN }}
+      AS_GRAPH_IT_GOOGLE_CALENDAR_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_GOOGLE_CALENDAR_ACCESS_TOKEN }}
+    steps:
+      - name: Set up Node.js and install dependencies
+        uses: decaf-ts/reusable-actions/actions/node-setup@master
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Unit-test the gate/report tool
+        run: node --test .github/scripts/live-vendor-matrix.test.mjs
+      - name: Prepare local integration services
+        run: npm run prepare-it-tests
+      - name: Run live vendor matrix (credential-gated)
+        run: node .github/scripts/live-vendor-matrix.mjs report --mode live --execute --output .github/live-vendor-matrix-report/report
+      - name: Tear down local integration services
+        if: always()
+        run: npm run teardown-it-tests
+      - name: Upload live report + per-suite logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-vendor-matrix-report-live
+          path: .github/live-vendor-matrix-report/report
+          if-no-files-found: error
+          retention-days: 30

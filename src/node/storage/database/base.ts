@@ -18,7 +18,6 @@
 import { required } from "@decaf-ts/decorator-validation";
 import { uielement } from "@decaf-ts/ui-decorators";
 import type { DataSourceOptions } from "typeorm";
-import { TypeORMAdapter } from "@decaf-ts/for-typeorm";
 import { Adapter, Context } from "@decaf-ts/core";
 import { input, output } from "../../../shared/graph";
 import { GraphNode } from "../../base";
@@ -184,6 +183,11 @@ export abstract class DatabaseNode extends GraphNode<
     const alias = `as-graph-${this.driver}-${Date.now()}-${Math.random()
       .toString(36)
       .slice(2)}`;
+    // Loaded lazily so importing the node classes (and the manifests/fixture
+    // registries that enumerate them) never triggers `@decaf-ts/for-typeorm`'s
+    // module-load side effect (`Adapter.setCurrent("type-orm")`). Only an
+    // actually-executing database node pays for the TypeORM adapter.
+    const { TypeORMAdapter } = await import("@decaf-ts/for-typeorm");
     const adapter = new TypeORMAdapter(
       this.dataSourceOptions(
         host,

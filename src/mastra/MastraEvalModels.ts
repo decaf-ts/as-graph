@@ -16,6 +16,7 @@
  */
 import {
   date,
+  list,
   model,
   required,
   type,
@@ -56,6 +57,22 @@ function jsonSafeValueOrNull(value: unknown): unknown {
   if (value === undefined || value === null) return undefined;
   if (!isGraphJsonSafeValue(value)) return undefined;
   return cloneGraphJsonValue(value as GraphJsonValue);
+}
+
+/**
+ * Projects an unknown mastra row member into a JSON-safe object record, or
+ * `undefined` when the member is absent, not a plain object, or not JSON-safe.
+ *
+ * @param value - The raw mastra row member.
+ * @returns The JSON-safe object clone, or `undefined`.
+ */
+function jsonSafeObjectOrNull(
+  value: unknown
+): Record<string, unknown> | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) return undefined;
+  if (!isGraphJsonSafeValue(value)) return undefined;
+  return cloneGraphJsonValue(value as GraphJsonValue) as Record<string, unknown>;
 }
 
 /**
@@ -201,12 +218,88 @@ export class MastraEvalExperimentModel extends BaseModel {
 
   /** Scorer ids pinned at experiment create time, when any. */
   @column()
+  @list(() => String)
   @description("Scorer ids pinned at experiment create time, when any")
   @uielement("ngx-decaf-crud-field", {
     label: "graph.evals.experiment.scorerIds.label",
     readonly: true,
   })
   scorerIds?: string[];
+
+  /** Agent version the experiment recorded, when the target is an agent. */
+  @column()
+  @description("Agent version the experiment recorded, when the target is an agent")
+  @uielement("ngx-decaf-crud-field", {
+    label: "graph.evals.experiment.agentVersion.label",
+    readonly: true,
+  })
+  agentVersion?: string;
+
+  /** Experiment-set id grouping related experiments, when grouped. */
+  @column()
+  @index()
+  @description("Experiment-set id grouping related experiments, when grouped")
+  @uielement("ngx-decaf-crud-field", {
+    label: "graph.evals.experiment.experimentSetId.label",
+    readonly: true,
+  })
+  experimentSetId?: string;
+
+  /** Comparison id within the experiment set, when grouped. */
+  @column()
+  @index()
+  @description("Comparison id within the experiment set, when grouped")
+  @uielement("ngx-decaf-crud-field", {
+    label: "graph.evals.experiment.comparisonId.label",
+    readonly: true,
+  })
+  comparisonId?: string;
+
+  /** Variant id inside the comparison, when grouped. */
+  @column()
+  @description("Variant id inside the comparison, when grouped")
+  @uielement("ngx-decaf-crud-field", {
+    label: "graph.evals.experiment.variantId.label",
+    readonly: true,
+  })
+  variantId?: string;
+
+  /** Zero-based repetition index for the variant, when grouped. */
+  @column()
+  @type(Number)
+  @description("Zero-based repetition index for the variant, when grouped")
+  @uielement("ngx-decaf-crud-field", {
+    label: "graph.evals.experiment.trialIndex.label",
+    readonly: true,
+  })
+  trialIndex?: number;
+
+  /** Display metadata mastra recorded on the experiment, when any. */
+  @column()
+  @description("Display metadata mastra recorded on the experiment, when any")
+  metadata?: Record<string, unknown>;
+
+  /** Caller-provided source provenance, when recorded. */
+  @column()
+  @description("Caller-provided source provenance, when recorded")
+  provenance?: Record<string, unknown>;
+
+  /** Trusted runner-generated execution identity, when recorded. */
+  @column()
+  @description("Trusted runner-generated execution identity, when recorded")
+  runnerAttestation?: Record<string, unknown>;
+
+  /** Owning organization scope, when tenancy-scoped. */
+  @column()
+  @index()
+  @description("Owning organization scope, when tenancy-scoped")
+  organizationId?: string;
+
+  /** Owning project scope, when tenancy-scoped. */
+  @column()
+  @index()
+  @description("Owning project scope, when tenancy-scoped")
+  projectId?: string;
 
   /**
    * Experiment lifecycle status (required, never null): mastra's recorded
@@ -422,12 +515,44 @@ export class MastraEvalResultModel extends BaseModel {
 
   /** Review/analysis tags mastra recorded on the result, when any. */
   @column()
+  @list(() => String)
   @description("Review/analysis tags mastra recorded on the result, when any")
   @uielement("ngx-decaf-crud-field", {
     label: "graph.evals.result.tags.label",
     readonly: true,
   })
   tags?: string[];
+
+  /** Item metadata mastra recorded when the item ran, when any. */
+  @column()
+  @description("Item metadata mastra recorded when the item ran, when any")
+  metadata?: Record<string, unknown>;
+
+  /** Human review comment recorded on the result, when any. */
+  @column()
+  @description("Human review comment recorded on the result, when any")
+  @uielement("ngx-decaf-crud-field", {
+    label: "graph.evals.result.comment.label",
+    readonly: true,
+  })
+  comment?: string;
+
+  /** Diagnostic receipt for the attempt's tool mocks, when recorded. */
+  @column()
+  @description("Diagnostic receipt for the attempt's tool mocks, when recorded")
+  toolMockReport?: Record<string, unknown>;
+
+  /** Owning organization scope, when tenancy-scoped. */
+  @column()
+  @index()
+  @description("Owning organization scope, when tenancy-scoped")
+  organizationId?: string;
+
+  /** Owning project scope, when tenancy-scoped. */
+  @column()
+  @index()
+  @description("Owning project scope, when tenancy-scoped")
+  projectId?: string;
 
   /** Result start timestamp. */
   @date()
@@ -478,6 +603,26 @@ export interface MastraStorageExperimentRow {
   targetId?: unknown;
   /** Scorer ids pinned at create time, or null. */
   scorerIds?: unknown;
+  /** Agent version the experiment recorded, when the target is an agent. */
+  agentVersion?: unknown;
+  /** Experiment-set id grouping related experiments, or null. */
+  experimentSetId?: unknown;
+  /** Comparison id within the experiment set, or null. */
+  comparisonId?: unknown;
+  /** Variant id inside the comparison, or null. */
+  variantId?: unknown;
+  /** Zero-based repetition index for the variant, or null. */
+  trialIndex?: unknown;
+  /** Display metadata mastra recorded on the experiment, when any. */
+  metadata?: unknown;
+  /** Caller-provided source provenance, when recorded. */
+  provenance?: unknown;
+  /** Trusted runner-generated execution identity, when recorded. */
+  runnerAttestation?: unknown;
+  /** Owning organization scope, or null. */
+  organizationId?: unknown;
+  /** Owning project scope, or null. */
+  projectId?: unknown;
   /** Experiment lifecycle status. */
   status?: unknown;
   /** Total dataset items the experiment planned to run. */
@@ -526,6 +671,16 @@ export interface MastraStorageExperimentResultRow {
   status?: unknown;
   /** Review/analysis tags on the result, or null. */
   tags?: unknown;
+  /** Item metadata mastra recorded when the item ran, when any. */
+  metadata?: unknown;
+  /** Human review comment recorded on the result, or null. */
+  comment?: unknown;
+  /** Diagnostic receipt for the attempt's tool mocks, when recorded. */
+  toolMockReport?: unknown;
+  /** Owning organization scope, or null. */
+  organizationId?: unknown;
+  /** Owning project scope, or null. */
+  projectId?: unknown;
   /** Result start timestamp. */
   startedAt?: unknown;
   /** Result completion timestamp. */
@@ -562,6 +717,36 @@ export function mastraExperimentRowToModel(
     ...(stringOrNull(row.targetId) ? { targetId: stringOrNull(row.targetId) } : {}),
     ...(stringArrayOrNull(row.scorerIds)
       ? { scorerIds: stringArrayOrNull(row.scorerIds) }
+      : {}),
+    ...(stringOrNull(row.agentVersion)
+      ? { agentVersion: stringOrNull(row.agentVersion) }
+      : {}),
+    ...(stringOrNull(row.experimentSetId)
+      ? { experimentSetId: stringOrNull(row.experimentSetId) }
+      : {}),
+    ...(stringOrNull(row.comparisonId)
+      ? { comparisonId: stringOrNull(row.comparisonId) }
+      : {}),
+    ...(stringOrNull(row.variantId)
+      ? { variantId: stringOrNull(row.variantId) }
+      : {}),
+    ...(typeof row.trialIndex === "number" && Number.isFinite(row.trialIndex)
+      ? { trialIndex: Math.trunc(row.trialIndex) }
+      : {}),
+    ...(jsonSafeObjectOrNull(row.metadata)
+      ? { metadata: jsonSafeObjectOrNull(row.metadata) }
+      : {}),
+    ...(jsonSafeObjectOrNull(row.provenance)
+      ? { provenance: jsonSafeObjectOrNull(row.provenance) }
+      : {}),
+    ...(jsonSafeObjectOrNull(row.runnerAttestation)
+      ? { runnerAttestation: jsonSafeObjectOrNull(row.runnerAttestation) }
+      : {}),
+    ...(stringOrNull(row.organizationId)
+      ? { organizationId: stringOrNull(row.organizationId) }
+      : {}),
+    ...(stringOrNull(row.projectId)
+      ? { projectId: stringOrNull(row.projectId) }
       : {}),
     status: stringOrNull(row.status) ?? MASTRA_EVAL_STATUS_UNKNOWN,
     totalItems: countOf(row.totalItems, 0),
@@ -621,6 +806,19 @@ export function mastraExperimentResultRowToModel(
       : {}),
     ...(stringOrNull(row.traceId) ? { traceId: stringOrNull(row.traceId) } : {}),
     ...(stringArrayOrNull(row.tags) ? { tags: stringArrayOrNull(row.tags) } : {}),
+    ...(jsonSafeObjectOrNull(row.metadata)
+      ? { metadata: jsonSafeObjectOrNull(row.metadata) }
+      : {}),
+    ...(stringOrNull(row.comment) ? { comment: stringOrNull(row.comment) } : {}),
+    ...(jsonSafeObjectOrNull(row.toolMockReport)
+      ? { toolMockReport: jsonSafeObjectOrNull(row.toolMockReport) }
+      : {}),
+    ...(stringOrNull(row.organizationId)
+      ? { organizationId: stringOrNull(row.organizationId) }
+      : {}),
+    ...(stringOrNull(row.projectId)
+      ? { projectId: stringOrNull(row.projectId) }
+      : {}),
     startedAt,
     completedAt,
     createdAt,

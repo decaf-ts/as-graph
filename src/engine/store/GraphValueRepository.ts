@@ -201,7 +201,13 @@ export class GraphValueRepository extends Repository<
       existing = undefined;
     }
     if (existing) {
-      await this.update(Object.assign(existing, toModel(value)), ...args);
+      const next = toModel(value);
+      // `createdAt` is immutable on the persisted row; preserve the stored
+      // value so re-writes under an existing key update outputs in place
+      // instead of being rejected as an immutable update. `updatedAt` stays
+      // fresh from the incoming value.
+      next.createdAt = existing.createdAt;
+      await this.update(Object.assign(existing, next), ...args);
       return;
     }
     await this.create(toModel(value), ...args);

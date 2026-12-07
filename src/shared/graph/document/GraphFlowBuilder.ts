@@ -23,6 +23,11 @@ import type { GraphNodeInstance, GraphNodePinState } from "./GraphNodeInstance";
 import type { GraphErrorBoundaryConfiguration } from "./GraphErrorBoundaryConfiguration";
 import type { GraphLoopConfiguration } from "./GraphLoopConfiguration";
 import type { GraphNodeUiState } from "./GraphWorkflowUiState";
+import {
+  type GraphCanvasAnnotation,
+  type GraphCanvasAnnotationInput,
+  GRAPH_CANVAS_ANNOTATION_TYPE,
+} from "./GraphCanvasAnnotation";
 import type { GraphWorkflowDocument, GraphWorkflowPortInstance } from "./GraphWorkflowDocument";
 import {
   GraphWorkflowDocumentBuilder,
@@ -689,6 +694,36 @@ export class GraphFlowBuilder {
   position(nodeId: string, position: { x: number; y: number }): this {
     this.builder.patchNode(nodeId, {
       ui: { ...(this.uiOf(nodeId) ?? {}), position: { ...position } },
+    });
+    return this;
+  }
+
+  /**
+   * Adds a persisted canvas annotation (P4-13 / UI12) — the declarative
+   * counterpart of the editor's sticky-note affordance. Accepts numeric
+   * `x`/`y`/`width`/`height` or a full {@link GraphCanvasAnnotation}; it is
+   * stored on the document UI block and never becomes an executable node.
+   */
+  annotation(
+    input: GraphCanvasAnnotation | GraphCanvasAnnotationInput
+  ): this {
+    this.builder.addAnnotation(input);
+    return this;
+  }
+
+  /**
+   * Adds a sticky-note annotation with `text`, placing it with numeric
+   * geometry. Shorthand for {@link GraphFlowBuilder.annotation} with the
+   * `sticky-note` kind.
+   */
+  stickyNote(
+    text: string,
+    options: Omit<GraphCanvasAnnotationInput, "type" | "text"> = {}
+  ): this {
+    this.builder.addAnnotation({
+      ...options,
+      type: GRAPH_CANVAS_ANNOTATION_TYPE,
+      text,
     });
     return this;
   }

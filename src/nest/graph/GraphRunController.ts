@@ -31,7 +31,11 @@ import {
 import { Observable } from "rxjs";
 import { NotFoundError, ValidationError } from "@decaf-ts/db-decorators";
 import { AuthorizationError, ForbiddenError } from "@decaf-ts/core";
-import type { GraphWorkflowDocument } from "../../shared/graph";
+import type {
+  GraphTestStepRequest,
+  GraphTestStepResult,
+  GraphWorkflowDocument,
+} from "../../shared/graph";
 import { DecafRequestContext, Public } from "@decaf-ts/for-nest";
 import type {
   GraphRunEventEnvelope,
@@ -44,7 +48,6 @@ import type {
   GraphRun,
   GraphRunCreateRequest,
 } from "../../";
-import { GraphExecutionError } from "../../engine/errors/GraphExecutionError";
 import { GraphRunService } from "../../";
 import {
   GraphWorkflowService,
@@ -58,6 +61,7 @@ import {
 } from "../../mastra/MastraRunMetricsEndpoint";
 import { toIsoDateString } from "./servingDates";
 import { GraphExecutionEngine } from "../../engine/execution/GraphExecutionEngine";
+import { graphTestStepResultToWire } from "../../engine/runs/GraphTestStep";
 
 /** Media types the binary endpoint may render inline; all others download. */
 const GRAPH_BINARY_INLINE_TYPES =
@@ -83,6 +87,8 @@ function graphBinaryPresignEnabled(): boolean {
 }
 import {
   GRAPH_SERVING_INTERNAL_ERROR_MESSAGE,
+  graphErrorHttpBody,
+  graphErrorHttpStatus,
   logUnmappedGraphServingError,
   type GraphServingErrorCorrelation,
 } from "./servingErrors";
@@ -132,6 +138,30 @@ export interface GraphRunRequestBody {
   inputs?: GraphExecutionValues;
 }
 
+/** Request body for pinning a node of a completed run (n8n-style pin). */
+export interface GraphRunPinRequestBody {
+  /** Also pin every upstream dependency (overrides the node's own default). */
+  includeDependencies?: boolean;
+  /** Optional namespace partition matching the run's pin namespace. */
+  namespace?: string;
+}
+
+/** Response of `POST /graph/runs/:runId/nodes/:nodeId/pin`. */
+export interface GraphRunPinResponse {
+  /** Run the pin's data came from. */
+  runId: string;
+  /** Node that was pinned. */
+  nodeId: string;
+  /** Whether the node now carries a pin. */
+  pinned: boolean;
+}
+
+/** Response of `DELETE /graph/runs/:runId/nodes/:nodeId/pin`. */
+export interface GraphRunUnpinResponse extends GraphRunPinResponse {
+  /** Number of pinned values removed for the node. */
+  removed: number;
+}
+
 /**
  * Maps a thrown Decaf error to the Nest HTTP equivalent for the run
  * lifecycle API: ownership/authorization failures become `403` (naming the
@@ -144,18 +174,6 @@ export interface GraphRunRequestBody {
  * @param {GraphServingErrorCorrelation} [correlation] - Request/run correlation ids attached to the server-side log.
  * @return {HttpException} The HTTP-mapped error to rethrow.
  */
-/** HTTP status of the run admission/idempotency failures. */
-const GRAPH_RUN_ERROR_STATUS: Record<string, HttpStatus> = {
-  GRAPH_RUN_CONCURRENCY_LIMIT: HttpStatus.TOO_MANY_REQUESTS,
-  GRAPH_QUOTA_EXCEEDED: HttpStatus.TOO_MANY_REQUESTS,
-  GRAPH_RUN_QUEUE_FULL: HttpStatus.TOO_MANY_REQUESTS,
-  GRAPH_QUOTA_STORAGE_EXCEEDED: HttpStatus.FORBIDDEN,
-  GRAPH_RUN_IDEMPOTENCY_CONFLICT: HttpStatus.UNPROCESSABLE_ENTITY,
-  GRAPH_RUN_SHUTTING_DOWN: HttpStatus.SERVICE_UNAVAILABLE,
-  GRAPH_RUN_DELETE_ACTIVE: HttpStatus.CONFLICT,
-  GRAPH_RUN_DELETE_UNSUPPORTED: HttpStatus.NOT_IMPLEMENTED,
-};
-
 /** Seconds a client should wait before retrying a 429/503. */
 const GRAPH_RUN_RETRY_AFTER_SECONDS = 5;
 
@@ -163,12 +181,6 @@ function graphRunHttpErrorOf(
   e: unknown,
   correlation: GraphServingErrorCorrelation = {}
 ): HttpException {
-  if (e instanceof GraphExecutionError && GRAPH_RUN_ERROR_STATUS[e.graphCode]) {
-    return new HttpException(
-      { message: e.message, code: e.graphCode },
-      GRAPH_RUN_ERROR_STATUS[e.graphCode]
-    );
-  }
   if (e instanceof ForbiddenError || e instanceof AuthorizationError) {
     return new HttpException(
       correlation.runId
@@ -176,6 +188,10 @@ function graphRunHttpErrorOf(
         : e.message,
       HttpStatus.FORBIDDEN
     );
+  }
+  const graphStatus = graphErrorHttpStatus(e);
+  if (graphStatus !== undefined) {
+    return new HttpException(graphErrorHttpBody(e), graphStatus);
   }
   if (e instanceof NotFoundError) {
     return new NotFoundException(e.message);
@@ -370,7 +386,10 @@ export class GraphRunController {
         HttpStatus.UNAUTHORIZED
       );
     }
-    if (graphWorkflowOwnerOf(this.requestContext) === undefined) {
+    if (
+      graphWorkflowOwnerOf(this.requestContext, { requireVerified: true }) ===
+      undefined
+    ) {
       throw new HttpException(
         "Graph run access requires an authenticated user",
         HttpStatus.UNAUTHORIZED
@@ -456,6 +475,147 @@ export class GraphRunController {
         res?.setHeader("Retry-After", String(GRAPH_RUN_RETRY_AFTER_SECONDS));
       }
       throw error;
+    }
+  }
+
+  /**
+   * Executes a synchronous single-node/subgraph "Test step" (SAA-2595 / P1-06,
+   * UI1 backend dependency).
+   *
+   * Unlike {@link createRun}, a Test step does not queue a persisted run: it
+   * isolates the selected node(s), injects the caller's upstream data, applies a
+   * node/time budget, and returns the per-node results and event sequence
+   * directly. The source workflow document is never mutated, pinned, cached or
+   * persisted. A saved `workflowId` is resolved through the workflow service
+   * (ownership/namespace enforced); an inline `workflow` is authorized by the
+   * engine's normal workflow/node auth gate before execution.
+   *
+   * @param {GraphTestStepRequest} body - Target selection, injected upstream data, and budget.
+   * @return {Promise<GraphTestStepResult>} The JSON-safe Test-step result.
+   * @throws {HttpException} The mapped graph-run HTTP error (`404` unknown/foreign workflow, `422` invalid target/selection/budget, `408`/`504` budget exhaustion, `501` when the controller has no execution engine).
+   */
+  @Post("test-steps")
+  @HttpCode(HttpStatus.OK)
+  async executeTestStep(
+    @Body() body: GraphTestStepRequest
+  ): Promise<GraphTestStepResult> {
+    const context = this.requireAuthenticatedContext();
+    const engine = this.engine;
+    if (!engine) {
+      throw new HttpException(
+        "Graph test step requires the graph execution engine",
+        HttpStatus.NOT_IMPLEMENTED
+      );
+    }
+    try {
+      let request: GraphTestStepRequest = body;
+      if (body?.workflowId !== undefined && body?.workflow === undefined) {
+        const workflowId = body.workflowId;
+        await this.workflowService.assertAccess(workflowId, context);
+        const workflow = await this.workflowService.getDocument(
+          workflowId,
+          context
+        );
+        request = { ...body, workflow, workflowId: undefined };
+      }
+      const result = await engine.executeTestStep(request, context);
+      return graphTestStepResultToWire(result);
+    } catch (e: unknown) {
+      throw graphRunHttpErrorOf(
+        e,
+        body?.workflowId !== undefined ? { workflowId: body.workflowId } : {}
+      );
+    }
+  }
+
+  /**
+   * Pins a node of a completed run (n8n-style data pinning): the node's
+   * outputs and, optionally, its upstream dependency outputs are stored
+   * through the engine's shared pinning service, so the next run reuses them
+   * and skips the pinned steps. The pin is addressed against the run that
+   * produced the data, never against a client-supplied document/result.
+   *
+   * @param {string} runId - Run id path parameter.
+   * @param {string} nodeId - Node id path parameter.
+   * @param {GraphRunPinRequestBody} body - Optional dependency/namespace options.
+   * @return {Promise<GraphRunPinResponse>} The pinned run/node identity.
+   * @throws {HttpException} `404` for an unknown run, `403` for a foreign owner,
+   *   `409` when the run has no completed result or the node cannot be pinned,
+   *   `501` when the controller has no execution engine.
+   */
+  @Post("runs/:runId/nodes/:nodeId/pin")
+  @HttpCode(HttpStatus.OK)
+  async pinRunNode(
+    @Param("runId") runId: string,
+    @Param("nodeId") nodeId: string,
+    @Body() body: GraphRunPinRequestBody = {}
+  ): Promise<GraphRunPinResponse> {
+    const context = this.requireAuthenticatedContext();
+    const callerOwner = this.ownerUserOf();
+    const engine = this.engine;
+    if (!engine) {
+      throw new HttpException(
+        "Graph pinning requires the graph execution engine",
+        HttpStatus.NOT_IMPLEMENTED
+      );
+    }
+    try {
+      const run = await this.runService.getRun(runId, callerOwner, context);
+      await engine.pinRunNode(
+        run,
+        nodeId,
+        {
+          ...(body?.includeDependencies !== undefined
+            ? { includeDependencies: body.includeDependencies }
+            : {}),
+          ...(body?.namespace !== undefined
+            ? { namespace: body.namespace }
+            : {}),
+        },
+        context
+      );
+      return { runId, nodeId, pinned: true };
+    } catch (e: unknown) {
+      throw graphRunHttpErrorOf(e, { runId });
+    }
+  }
+
+  /**
+   * Unpins a node: every pinned value recorded for the node in its workflow is
+   * removed and the files the pins held are released. Unpinning does not need
+   * the run result, so it still works after the run's data has been pruned.
+   *
+   * @param {string} runId - Run id path parameter (resolves the workflow).
+   * @param {string} nodeId - Node id path parameter.
+   * @param {GraphRunPinRequestBody} body - Optional namespace partition.
+   * @return {Promise<GraphRunUnpinResponse>} The unpinned run/node and count.
+   * @throws {HttpException} `404` for an unknown run, `403` for a foreign owner,
+   *   `501` when the controller has no execution engine.
+   */
+  @Delete("runs/:runId/nodes/:nodeId/pin")
+  @HttpCode(HttpStatus.OK)
+  async unpinRunNode(
+    @Param("runId") runId: string,
+    @Param("nodeId") nodeId: string,
+    @Body() body: GraphRunPinRequestBody = {}
+  ): Promise<GraphRunUnpinResponse> {
+    const context = this.requireAuthenticatedContext();
+    const callerOwner = this.ownerUserOf();
+    const engine = this.engine;
+    if (!engine) {
+      throw new HttpException(
+        "Graph pinning requires the graph execution engine",
+        HttpStatus.NOT_IMPLEMENTED
+      );
+    }
+    try {
+      const run = await this.runService.getRun(runId, callerOwner, context);
+      const removed = await engine.unpinRunNode(run, nodeId, {
+        ...(body?.namespace !== undefined ? { namespace: body.namespace } : {}),
+      });
+      return { runId, nodeId, pinned: false, removed };
+    } catch (e: unknown) {
+      throw graphRunHttpErrorOf(e, { runId });
     }
   }
 

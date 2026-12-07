@@ -114,7 +114,13 @@ export class GraphPinningService {
       }
       const inputs = result.inputs ?? {};
       const depFingerprints = this.dependencyFingerprints(plan, nodeId, options.result);
-      const key = this.createValueKey(options.document.id, node, inputs, depFingerprints);
+      const key = this.createValueKey(
+        options.document.id,
+        node,
+        inputs,
+        depFingerprints,
+        options.namespace
+      );
       const now = new Date().toISOString();
       const cached: GraphCachedValue = {
         key,
@@ -141,6 +147,76 @@ export class GraphPinningService {
     };
     await this.store.deleteCached(key);
     await this.releasePinnedBinaries(key);
+  }
+
+  /**
+   * Removes every pinned value recorded for a node, regardless of its
+   * fingerprint. n8n treats a node as carrying at most one pin, and the node
+   * editor's unpin action must not require the caller to reconstruct the
+   * fingerprint the pin was created with (which depends on the inputs and
+   * upstream dependencies of the run that produced it).
+   *
+   * @param workflowId - The workflow whose node pins are removed.
+   * @param nodeId - The node to unpin.
+   * @param namespace - Optional namespace partition to restrict the removal to.
+   * @returns The number of pinned values removed.
+   */
+  async unpinNodeValues(
+    workflowId: string,
+    nodeId: string,
+    namespace?: string
+  ): Promise<number> {
+    const values = await this.store.listCached({
+      workflowId,
+      nodeId,
+      ...(namespace !== undefined ? { namespace } : {}),
+    });
+    let removed = 0;
+    for (const value of values) {
+      if (!value.pinned) continue;
+      await this.store.deleteCached(value.key);
+      await this.releasePinnedBinaries(value.key);
+      removed++;
+    }
+    return removed;
+  }
+
+  /**
+   * Computes the dependency fingerprints for a node from a caller-supplied
+   * lookup of each dependency's effective inputs. The engine local backend
+   * reads them from its accumulated frame results; a translated backend
+   * (Mastra) captures them as each upstream step runs. Both paths therefore
+   * fingerprint the same inputs.
+   *
+   * @param plan - The execution plan containing the node.
+   * @param nodeId - The node whose upstream dependency fingerprints are needed.
+   * @param inputsOf - Returns the effective inputs a node ran with, if known.
+   * @returns The dependency fingerprints keyed by dependency node id.
+   */
+  computeDependencyFingerprints(
+    plan: GraphExecutionPlan,
+    nodeId: string,
+    inputsOf: (nodeId: string) => GraphExecutionValues | undefined
+  ): Record<string, string> {
+    const dependencies = this.dependencyResolver.getDependencies(plan, nodeId);
+    const fingerprints: Record<string, string> = {};
+    for (const dependencyId of dependencies) {
+      const node = plan.nodes.find((entry) => entry.id === dependencyId);
+      if (!node) continue;
+      const inputs = inputsOf(dependencyId) ?? {};
+      const nestedDependencies = this.computeDependencyFingerprints(
+        plan,
+        dependencyId,
+        inputsOf
+      );
+      fingerprints[dependencyId] = this.computeFingerprint(
+        plan.workflowId,
+        node,
+        inputs,
+        nestedDependencies
+      );
+    }
+    return fingerprints;
   }
 
   /**

@@ -27,6 +27,7 @@ import { GRAPH_BUILT_IN_NODE_CLASSES_BY_KIND } from "../../../src/node";
 import { document, edge, node, port } from "../../../src/workflows/builders";
 import { runFixtureDocument } from "../../fixtures/workflow-engine";
 import { webhookFormFixture } from "../../../src/workflows/basic/webhook-form.workflow";
+import { foreachBreakDocument } from "../../../src/workflows/basic/foreach-break.workflow";
 import { isGraphBinaryReference } from "../../../src/shared/graph";
 import {
   resetGraphInjectables,
@@ -147,23 +148,20 @@ describe("Mastra engine — engine-neutral node parity", () => {
     expect(adapted.has("core.utility.code")).toBe(true);
   });
 
-  it("blacklists the kinds Mastra cannot run: not in the catalogue, rejected by validation", async () => {
+  it("presents core.flow.break in the catalogue and validates a foreach-with-break document", async () => {
     const catalogue = moduleRef.get(GraphNodeCatalogue);
     const kinds = catalogue.listManifests().map((manifest) => manifest.kind);
-    expect(kinds).not.toContain("core.flow.break");
+    expect(kinds).toContain("core.flow.break");
     expect(kinds).toContain("core.loop.foreach");
     expect(kinds).toContain("core.agent");
 
-    const doc = document({
-      id: "mastra-parity-break",
-      inputs: [port("items")],
-      outputs: [],
-      nodes: [node("stop", "core.flow.break")],
-      edges: [edge("e1", ["workflow", "items"], ["node", "stop", "value"])],
+    const validation = await engine.validateWorkflowDocument(
+      foreachBreakDocument
+    );
+    expect({ valid: validation.valid, issues: validation.issues }).toEqual({
+      valid: true,
+      issues: [],
     });
-    const validation = await engine.validateWorkflowDocument(doc);
-    expect(validation.valid).toBe(false);
-    expect(JSON.stringify(validation.issues)).toContain("core.flow.break");
   });
 
   it("runs a data + file pipeline with the same outputs as the local engine", async () => {

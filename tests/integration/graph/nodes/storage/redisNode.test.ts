@@ -53,6 +53,9 @@ describe("core.storage.redis (real Redis)", () => {
       key: "greeting",
     });
     expect(get.result).toEqual({ hello: "world" });
+    // SAA-2808: `get` also emits the decoded read on the declared `value` output.
+    expect(get.value).toEqual({ hello: "world" });
+    expect(get.value).toEqual(get.result);
   });
 
   it("honours a TTL and reports the remaining ttl", async () => {
@@ -134,6 +137,11 @@ describe("core.storage.redis (real Redis)", () => {
     });
     expect(poppedLeft.result).toBe("left");
     expect(poppedRight.result).toBe("right");
+    // SAA-2808: pops also emit the decoded read on the declared `value` output.
+    expect(poppedLeft.value).toBe("left");
+    expect(poppedRight.value).toBe("right");
+    expect(poppedLeft.value).toBe(poppedLeft.result);
+    expect(poppedRight.value).toBe(poppedRight.result);
   });
 
   it("lists keys under the configured prefix", async () => {
@@ -160,6 +168,51 @@ describe("core.storage.redis (real Redis)", () => {
       value: "payload",
     });
     expect(published.result).toBe(0);
+  });
+
+  it("publishes on the prefixed channel (prefix:channel) matching the redis trigger", async () => {
+    // SAA-2808: `core.trigger.redis` subscribes to `prefix:pattern`, so the
+    // producer must publish on `prefix:channel` for the pair to line up.
+    const channel = "events";
+    const scopedChannel = `${prefix}:${channel}`;
+    const subscriber = new RedisAdapter(
+      { host: ENDPOINTS.redis.host, port: ENDPOINTS.redis.port },
+      `${prefix}-pubsub-sub`
+    );
+    await subscriber.initialize();
+    const received: Array<{ message: string; channel: string }> = [];
+    try {
+      await subscriber.client.subscribe(
+        scopedChannel,
+        (message: string, channelName: string) => {
+          received.push({ message, channel: channelName });
+        }
+      );
+
+      const published = await runNode(RedisNode, kind, {
+        host: ENDPOINTS.redis.host,
+        port: ENDPOINTS.redis.port,
+        prefix,
+        operation: "publish",
+        channel,
+        value: "payload",
+      });
+      expect(published.result).toBe(1);
+      expect(published.count).toBe(1);
+
+      const deadline = Date.now() + 5000;
+      while (received.length === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(received).toEqual([
+        { message: "payload", channel: scopedChannel },
+      ]);
+    } finally {
+      await subscriber.client
+        .unsubscribe(scopedChannel)
+        .catch(() => undefined);
+      await subscriber.shutdown().catch(() => undefined);
+    }
   });
 
   it("returns server info", async () => {

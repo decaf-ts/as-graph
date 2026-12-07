@@ -21,8 +21,7 @@
  * `if` and `switch` run their own class too (the compiler gates the
  * downstream branches on the ports they emit). The loops and human approval
  * are translated into Mastra's own constructs and are not adapted here, and
- * `core.flow.break` is left out because a Mastra `foreach` cannot be
- * interrupted from inside its body.
+ * `core.flow.break` is compiled by the workflow compiler into a break step.
  */
 import { z } from "zod";
 import { GraphExecutionError } from "../engine/errors/GraphExecutionError";
@@ -59,16 +58,15 @@ import type { MastraNodeStepHandler, MastraNodeStepOptions } from "./types";
  */
 /**
  * Engine-neutral kinds the Mastra engine cannot run at all. The backend
- * blacklists them (`unsupportedNodeKinds`), so they never appear in the Mastra
- * catalogue: `core.flow.break` interrupts a loop from inside its body, and a
- * Mastra `foreach` cannot be interrupted.
+ * blacklists these (`unsupportedNodeKinds`). Every built-in kind is now
+ * representable: loops run under an outer step and `core.flow.break` compiles
+ * to a break step whose sentinel ends the enclosing loop.
  */
-export const MASTRA_UNSUPPORTED_NODE_KINDS: readonly string[] = [
-  "core.flow.break",
-];
+export const MASTRA_UNSUPPORTED_NODE_KINDS: readonly string[] = [];
 
 export const MASTRA_ENGINE_NEUTRAL_EXCLUDED_KINDS: readonly string[] = [
   "core.loop.foreach",
+  "core.loop.batches",
   "core.loop.while",
   "core.loop.until",
   "core.flow.humanApproval",

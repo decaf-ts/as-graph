@@ -20,6 +20,7 @@ import {
   AgentSkillNode,
   AgentSkillSelectorNode,
   AgentSandboxNode,
+  AgentWorkspaceNode,
   AgentScorerNode,
   AgentScorerSelectorNode,
   MASTRA_AGENT_FAMILY_NODES,
@@ -110,6 +111,27 @@ const CASES: FamilyCase[] = [
     connection: ["sandbox", MASTRA_AGENT_ZONE.sandbox],
   },
   {
+    name: "workspace",
+    node: AgentWorkspaceNode,
+    kind: "core.agent.workspace",
+    inputs: [
+      "workspaceId",
+      "name",
+      "description",
+      "basePath",
+      "contained",
+      "readOnly",
+      "allowedPaths",
+      "workingDirectory",
+      "isolation",
+      "timeoutMs",
+      "envRefs",
+      "metadata",
+    ],
+    outputs: ["resource"],
+    connection: ["workspace", "workspace"],
+  },
+  {
     name: "scorer",
     node: AgentScorerNode,
     kind: "core.agent.scorer",
@@ -128,7 +150,7 @@ const CASES: FamilyCase[] = [
 ];
 
 describe("Mastra AI-family nodes — manifest surface (SAA-836 M3)", () => {
-  it("exposes exactly the ten family kinds plus their registered constructors", () => {
+  it("exposes the eleven family kinds plus their registered constructors", () => {
     expect(CASES.map((entry) => entry.kind)).toEqual([
       "core.agent.tool",
       "core.agent.toolSelector",
@@ -138,10 +160,11 @@ describe("Mastra AI-family nodes — manifest surface (SAA-836 M3)", () => {
       "core.agent.skill",
       "core.agent.skillSelector",
       "core.agent.sandbox",
+      "core.agent.workspace",
       "core.agent.scorer",
       "core.agent.scorerSelector",
     ]);
-    expect(MASTRA_AGENT_FAMILY_NODES).toHaveLength(10);
+    expect(MASTRA_AGENT_FAMILY_NODES).toHaveLength(11);
   });
 
   it("declares the canonical agent connection zones", () => {

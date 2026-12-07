@@ -17,9 +17,24 @@ exports.handlers = {
     e.source = e.source
       .replace(/@(param|return|type|typedef|property) \{readonly /g, "@$1 {")
       .replace(/@(param|return|type|typedef|property) \{Array<readonly /g, "@$1 {Array<")
+      // better-docs/typescript emits TS type-predicate return types (e.g.
+      // `value is Foo`, `e is Error & Baz`) verbatim into a JSDoc tag, which
+      // catharsis cannot parse; the documented contract is a boolean predicate.
+      .replace(
+        /@(param|return|type|typedef|property) \{([A-Za-z_$][\w$.]* is [^{}@]+)\}/g,
+        "@$1 {boolean}"
+      )
       .replace(
         /@(param|return|type|typedef|property) \{([A-Za-z_$][\w$.]*)\["([^"\]]+)"\]\}/g,
         "@$1 {$2.$3}"
+      )
+      // better-docs/typescript appends an anchor line for every member; for a
+      // computed method name (`static [Symbol.hasInstance](...)`) the anchor is
+      // malformed JavaScript (e.g. `Class.instance: unknown`), which aborts
+      // parsing. Collapse those anchors to a valid expression.
+      .replace(
+        /^([A-Za-z_$][\w$]*)\.(?:\([^\n)]*\)|[A-Za-z_$][\w$]*:[^\n]*)\s*$/gm,
+        "$1.className"
       )
       .replace(
         /@(param|return|type|typedef|property) \{([^{}@]+)\}/g,

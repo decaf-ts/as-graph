@@ -8,7 +8,8 @@
  * mastra uses — the default `pMap(iterable, mapper, {concurrency})` export —
  * with p-map's default semantics (bounded concurrency pool, reject on the
  * first mapper error). Mapped in place of `p-map` via `moduleNameMapper` in
- * `jest.eval.config.cjs` only; the normal jest suite never loads it.
+ * `jest.eval.config.cjs` and the main `jest.config.cjs` (the P2-06 eval-run
+ * integration suite loads the datasets manager through the main config).
  *
  * @param {ArrayLike<unknown>} iterable - Items to map over.
  * @param {(element: unknown, index: number) => Promise<unknown>} mapper - Async mapper.

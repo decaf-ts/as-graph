@@ -186,29 +186,43 @@ describe("SAA-1027 Stage 3b service order", () => {
     await unreachable.shutdown();
   });
 
-  it("keeps imapflow dynamic and optional at runtime", async () => {
+  it("fails closed with the optional-dependency message when imapflow is absent", async () => {
     const email = new EmailService();
     await email.initialize({
       provider: "graph",
       token: "service-order-token",
       graphBaseUrl: `${http.baseUrl}/graph`,
     });
-    const imapflowInstalled = (() => {
-      try {
-        require.resolve("imapflow");
-        return true;
-      } catch {
-        return false;
+    // Drive the absent branch deterministically even though the optional peer
+    // is installed for development (`imapflow` is a devDependency).
+    (
+      email as unknown as { importImapFlow: () => Promise<unknown> }
+    ).importImapFlow = async () => {
+      const error = new Error("Cannot find module 'imapflow'");
+      (error as NodeJS.ErrnoException).code = "MODULE_NOT_FOUND";
+      throw error;
+    };
+    const error = await email.listImapMessages().catch((caught) => caught);
+    expect(error).toBeInstanceOf(InternalError);
+    expect(error.message).toMatch(/optional 'imapflow' package/);
+    await email.shutdown();
+  });
+
+  it("keeps the optional import dynamic and requires a host when imapflow is present", async () => {
+    const email = new EmailService();
+    await email.initialize({
+      provider: "graph",
+      token: "service-order-token",
+      graphBaseUrl: `${http.baseUrl}/graph`,
+    });
+    (
+      email as unknown as {
+        importImapFlow: () => Promise<{ ImapFlow: unknown }>;
       }
-    })();
-    await expect(email.listImapMessages()).rejects.toBeInstanceOf(
-      InternalError
-    );
-    await expect(email.listImapMessages()).rejects.toThrow(
-      imapflowInstalled
-        ? /IMAP requires a host/
-        : /optional 'imapflow' package/
-    );
+    ).importImapFlow = async () => ({ ImapFlow: class FakeImapFlow {} });
+    const error = await email.listImapMessages().catch((caught) => caught);
+    expect(error).toBeInstanceOf(InternalError);
+    expect(error.message).toMatch(/IMAP requires a host/);
     await email.shutdown();
   });
 });

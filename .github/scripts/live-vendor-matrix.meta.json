@@ -1,0 +1,220 @@
+{
+  "version": 1,
+  "description": "Live vendor matrix metadata for as-graph. Single source of truth for which credential-gated integration suites count as LIVE vendor proof, which environment variables each vendor needs, and how the CI job executes them. Consumed by .github/scripts/live-vendor-matrix.mjs and .github/workflows/live-vendor-matrix.yml.",
+  "gate": {
+    "repoVariable": "AS_GRAPH_LIVE_CREDENTIALS",
+    "dispatchInput": "AS_GRAPH_LIVE_CREDENTIALS_DISPATCH",
+    "note": "LIVE execution requires the explicit switch to be true AND at least one vendor to have all of its required credentials present. A LIVE run with zero prepared vendors fails the job; it never degrades into an all-skip green pass."
+  },
+  "suites": [
+    {
+      "id": "comms",
+      "label": "Comms vendor live suites (Slack, Telegram, Teams, Gmail)",
+      "layer": "integration",
+      "testFile": "tests/integration/graph/nodes/comms/commsNodes.test.ts",
+      "command": [
+        "npm",
+        "run",
+        "test:integration:standard",
+        "--",
+        "--runTestsByPath",
+        "tests/integration/graph/nodes/comms/commsNodes.test.ts",
+        "--runInBand"
+      ],
+      "vendors": [
+        {
+          "id": "slack",
+          "label": "Slack",
+          "kind": "core.comms.slack",
+          "testName": "live: Slack lists one conversation with a real bot token",
+          "env": ["AS_GRAPH_IT_SLACK_BOT_TOKEN"]
+        },
+        {
+          "id": "telegram",
+          "label": "Telegram",
+          "kind": "core.comms.telegram",
+          "testName": "live: Telegram getMe returns the bot identity",
+          "env": ["AS_GRAPH_IT_TELEGRAM_BOT_TOKEN"]
+        },
+        {
+          "id": "teams",
+          "label": "Microsoft Teams",
+          "kind": "core.comms.teams",
+          "testName": "live: Teams delivers a webhook message",
+          "env": ["AS_GRAPH_IT_TEAMS_WEBHOOK_URL"]
+        },
+        {
+          "id": "gmail",
+          "label": "Gmail",
+          "kind": "core.comms.gmail",
+          "testName": "live: Gmail lists labels with a real access token",
+          "env": ["AS_GRAPH_IT_GMAIL_ACCESS_TOKEN"],
+          "optionalEnv": ["AS_GRAPH_IT_GMAIL_USER_ID"]
+        }
+      ]
+    },
+    {
+      "id": "io",
+      "label": "Data/IO vendor live suites (Google Sheets, Airtable)",
+      "layer": "integration",
+      "testFile": "tests/integration/graph/nodes/io/ioNodes.test.ts",
+      "command": [
+        "npm",
+        "run",
+        "test:integration:standard",
+        "--",
+        "--runTestsByPath",
+        "tests/integration/graph/nodes/io/ioNodes.test.ts",
+        "--runInBand"
+      ],
+      "vendors": [
+        {
+          "id": "google-sheets",
+          "label": "Google Sheets",
+          "kind": "core.io.googleSheets",
+          "testName": "live: Google Sheets reads a real range",
+          "env": [
+            "AS_GRAPH_IT_GOOGLE_SHEETS_ACCESS_TOKEN",
+            "AS_GRAPH_IT_GOOGLE_SHEETS_SPREADSHEET_ID",
+            "AS_GRAPH_IT_GOOGLE_SHEETS_RANGE"
+          ]
+        },
+        {
+          "id": "airtable",
+          "label": "Airtable",
+          "kind": "core.io.airtable",
+          "testName": "live: Airtable lists records from a real base",
+          "env": [
+            "AS_GRAPH_IT_AIRTABLE_TOKEN",
+            "AS_GRAPH_IT_AIRTABLE_BASE_ID",
+            "AS_GRAPH_IT_AIRTABLE_TABLE"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "devops",
+      "label": "DevOps vendor live suites (GitHub, GitLab)",
+      "layer": "integration",
+      "testFile": "tests/integration/graph/nodes/devops/githubGitlabNodes.test.ts",
+      "command": [
+        "npm",
+        "run",
+        "test:integration:standard",
+        "--",
+        "--runTestsByPath",
+        "tests/integration/graph/nodes/devops/githubGitlabNodes.test.ts",
+        "--runInBand"
+      ],
+      "vendors": [
+        {
+          "id": "github",
+          "label": "GitHub",
+          "kind": "core.devops.github",
+          "testName": "live: GitHub reads a real repository",
+          "env": ["AS_GRAPH_IT_GITHUB_TOKEN", "AS_GRAPH_IT_GITHUB_REPO"]
+        },
+        {
+          "id": "gitlab",
+          "label": "GitLab",
+          "kind": "core.devops.gitlab",
+          "testName": "live: GitLab reads a real project",
+          "env": [
+            "AS_GRAPH_IT_GITLAB_TOKEN",
+            "AS_GRAPH_IT_GITLAB_URL",
+            "AS_GRAPH_IT_GITLAB_PROJECT"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "stage5c-vendors",
+      "label": "Stage 5c vendor live suites (Discord, WhatsApp, Outlook, Excel, Confluence, Jira, Google Docs, SharePoint, Google Calendar)",
+      "layer": "integration",
+      "testFile": "tests/integration/graph/nodes/vendors/Stage5cVendorNodesLive.test.ts",
+      "command": [
+        "npm",
+        "run",
+        "test:integration:standard",
+        "--",
+        "--runTestsByPath",
+        "tests/integration/graph/nodes/vendors/Stage5cVendorNodesLive.test.ts",
+        "--runInBand"
+      ],
+      "vendors": [
+        {
+          "id": "discord",
+          "label": "Discord",
+          "kind": "core.comms.discord",
+          "testName": "core.comms.discord live getChannel",
+          "env": ["AS_GRAPH_IT_DISCORD_BOT_TOKEN", "AS_GRAPH_IT_DISCORD_CHANNEL_ID"]
+        },
+        {
+          "id": "whatsapp",
+          "label": "WhatsApp",
+          "kind": "core.comms.whatsApp",
+          "testName": "core.comms.whatsApp live getMedia",
+          "env": [
+            "AS_GRAPH_IT_WHATSAPP_TOKEN",
+            "AS_GRAPH_IT_WHATSAPP_PHONE_NUMBER_ID",
+            "AS_GRAPH_IT_WHATSAPP_MEDIA_ID"
+          ]
+        },
+        {
+          "id": "outlook",
+          "label": "Microsoft Outlook",
+          "kind": "core.comms.microsoftOutlook",
+          "testName": "core.comms.microsoftOutlook live listMessages",
+          "env": ["AS_GRAPH_IT_OUTLOOK_ACCESS_TOKEN"]
+        },
+        {
+          "id": "excel",
+          "label": "Microsoft Excel",
+          "kind": "core.io.microsoftExcel",
+          "testName": "core.io.microsoftExcel live listWorksheets",
+          "env": ["AS_GRAPH_IT_EXCEL_ACCESS_TOKEN", "AS_GRAPH_IT_EXCEL_ITEM_ID"]
+        },
+        {
+          "id": "confluence",
+          "label": "Confluence",
+          "kind": "core.io.confluence",
+          "testName": "core.io.confluence live listSpaces",
+          "env": ["AS_GRAPH_IT_CONFLUENCE_BASE_URL", "AS_GRAPH_IT_CONFLUENCE_TOKEN"],
+          "optionalEnv": ["AS_GRAPH_IT_CONFLUENCE_USERNAME"]
+        },
+        {
+          "id": "jira",
+          "label": "Jira",
+          "kind": "core.io.jira",
+          "testName": "core.io.jira live search",
+          "env": ["AS_GRAPH_IT_JIRA_BASE_URL", "AS_GRAPH_IT_JIRA_TOKEN"],
+          "optionalEnv": ["AS_GRAPH_IT_JIRA_USERNAME"]
+        },
+        {
+          "id": "google-docs",
+          "label": "Google Docs",
+          "kind": "core.io.googleDocs",
+          "testName": "core.io.googleDocs live getDocument",
+          "env": [
+            "AS_GRAPH_IT_GOOGLE_DOCS_ACCESS_TOKEN",
+            "AS_GRAPH_IT_GOOGLE_DOCS_DOCUMENT_ID"
+          ]
+        },
+        {
+          "id": "sharepoint",
+          "label": "Microsoft SharePoint",
+          "kind": "core.io.microsoftSharePoint",
+          "testName": "core.io.microsoftSharePoint live listSites",
+          "env": ["AS_GRAPH_IT_SHAREPOINT_ACCESS_TOKEN"]
+        },
+        {
+          "id": "google-calendar",
+          "label": "Google Calendar",
+          "kind": "core.io.googleCalendar",
+          "testName": "core.io.googleCalendar live listCalendars",
+          "env": ["AS_GRAPH_IT_GOOGLE_CALENDAR_ACCESS_TOKEN"]
+        }
+      ]
+    }
+  ]
+}

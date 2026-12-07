@@ -18,6 +18,7 @@
         "model": "Model",
         "memory": "Memory",
         "workspace": "Workspace",
+        "knowledge": "Knowledge",
         "tools": "Tools",
         "hooks": "Hooks",
         "skill": "Skill",
@@ -39,7 +40,7 @@
         },
         "webhook": {
           "name": "Webhook trigger",
-          "description": "Starts the workflow when an HTTP request is received on the configured path and method.",
+          "description": "Starts the workflow when an HTTP request is received on the configured path and method. Trigger configuration is parameter-only (no data-flow options).",
           "ports": {
             "input": {
               "schema": {
@@ -62,7 +63,7 @@
         },
         "schedule": {
           "name": "Schedule trigger",
-          "description": "Starts the workflow on a cron-like schedule with timezone support.",
+          "description": "Starts the workflow on a cron-like schedule with timezone support. Trigger configuration is parameter-only (no data-flow options).",
           "ports": {
             "input": {
               "cron": {
@@ -96,7 +97,7 @@
         },
         "form": {
           "name": "Form trigger",
-          "description": "Starts the workflow when a generated form is submitted. Field definitions drive the form schema.",
+          "description": "Starts the workflow when a generated form is submitted. Field definitions drive the form schema; trigger configuration is parameter-only (no data-flow options).",
           "ports": {
             "input": {
               "schema": {
@@ -158,7 +159,7 @@
         },
         "error": {
           "name": "Error trigger",
-          "description": "Starts an error workflow when another workflow fails, carrying the failing execution, workflow, and error context.",
+          "description": "Starts an error workflow when another workflow fails, carrying the failing execution, workflow, and error context. Trigger configuration is parameter-only (no data-flow options).",
           "ports": {
             "input": {
               "payload": {
@@ -401,6 +402,225 @@
               "label": "Timeout (ms)"
             }
           }
+        },
+        "imap": {
+          "name": "IMAP trigger",
+          "description": "Starts the workflow when a new message arrives in an IMAP mailbox.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Optional input"
+              }
+            },
+            "output": {
+              "payload": {
+                "label": "Payload"
+              },
+              "message": {
+                "label": "Message"
+              },
+              "uid": {
+                "label": "UID"
+              },
+              "subject": {
+                "label": "Subject"
+              },
+              "from": {
+                "label": "From"
+              },
+              "date": {
+                "label": "Date"
+              },
+              "text": {
+                "label": "Text"
+              }
+            }
+          },
+          "fields": {
+            "host": {
+              "label": "IMAP host",
+              "placeholder": "imap.example.com"
+            },
+            "port": {
+              "label": "Port"
+            },
+            "secure": {
+              "label": "Use TLS"
+            },
+            "mailbox": {
+              "label": "Mailbox",
+              "placeholder": "INBOX"
+            },
+            "unseen": {
+              "label": "Only unseen messages"
+            },
+            "since": {
+              "label": "Since (date)"
+            },
+            "limit": {
+              "label": "Max messages"
+            },
+            "waitForNew": {
+              "label": "Wait for a new message"
+            },
+            "timeoutMs": {
+              "label": "Timeout (ms)"
+            },
+            "pollIntervalMs": {
+              "label": "Poll interval (ms)"
+            }
+          }
+        },
+        "rss": {
+          "name": "RSS trigger",
+          "description": "Starts the workflow from the newest item in an RSS or Atom feed.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Optional input"
+              }
+            },
+            "output": {
+              "payload": {
+                "label": "Payload"
+              },
+              "item": {
+                "label": "Feed item"
+              },
+              "title": {
+                "label": "Title"
+              },
+              "link": {
+                "label": "Link"
+              },
+              "publishedAt": {
+                "label": "Published at"
+              },
+              "items": {
+                "label": "Feed items"
+              },
+              "feed": {
+                "label": "Feed"
+              }
+            }
+          },
+          "fields": {
+            "url": {
+              "label": "Feed URL",
+              "placeholder": "https://example.com/feed.xml"
+            },
+            "limit": {
+              "label": "Max items"
+            },
+            "since": {
+              "label": "Since (date)"
+            },
+            "timeoutMs": {
+              "label": "Timeout (ms)"
+            }
+          }
+        },
+        "ical": {
+          "name": "iCalendar trigger",
+          "description": "Starts the workflow from the next upcoming event in an iCalendar feed.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Optional input"
+              }
+            },
+            "output": {
+              "payload": {
+                "label": "Payload"
+              },
+              "event": {
+                "label": "Event"
+              },
+              "summary": {
+                "label": "Summary"
+              },
+              "start": {
+                "label": "Start"
+              },
+              "end": {
+                "label": "End"
+              },
+              "events": {
+                "label": "Upcoming events"
+              },
+              "calendar": {
+                "label": "Calendar"
+              }
+            }
+          },
+          "fields": {
+            "url": {
+              "label": "Calendar URL",
+              "placeholder": "https://example.com/calendar.ics"
+            },
+            "since": {
+              "label": "Since (date)"
+            },
+            "lookaheadDays": {
+              "label": "Look-ahead days"
+            },
+            "limit": {
+              "label": "Max events"
+            },
+            "timeoutMs": {
+              "label": "Timeout (ms)"
+            }
+          }
+        },
+        "file": {
+          "name": "File trigger",
+          "description": "Starts the workflow when a file under the configured path is added or changed.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Optional input"
+              }
+            },
+            "output": {
+              "payload": {
+                "label": "Payload"
+              },
+              "event": {
+                "label": "Event"
+              },
+              "path": {
+                "label": "Path"
+              },
+              "absolutePath": {
+                "label": "Absolute path"
+              },
+              "size": {
+                "label": "Size (bytes)"
+              },
+              "modifiedAt": {
+                "label": "Modified at"
+              }
+            }
+          },
+          "fields": {
+            "paths": {
+              "label": "Watch paths",
+              "placeholder": "inbox/, reports/new.xlsx"
+            },
+            "recursive": {
+              "label": "Watch recursively"
+            },
+            "match": {
+              "label": "Glob match",
+              "placeholder": "**/*.csv"
+            },
+            "debounceMs": {
+              "label": "Debounce (ms)"
+            },
+            "timeoutMs": {
+              "label": "Timeout (ms)"
+            }
+          }
         }
       },
       "flow_control": {
@@ -443,7 +663,7 @@
         },
         "switch": {
           "name": "Switch",
-          "description": "Multi-branch switch. Routes the input to the first matching case output, or the default output.",
+          "description": "Multi-branch switch. Routes the input to the first matching case output, or the default output. Cases and the default output are configured as parameters; the catalogue publishes them as dynamic ports instead of static outputs.",
           "ports": {
             "input": {
               "value": {
@@ -560,6 +780,26 @@
             }
           }
         },
+        "stop_and_error": {
+          "name": "Stop and error",
+          "description": "Fails the run immediately with a typed error. The workflow terminates in a FAILED state on every driver.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Value"
+              }
+            }
+          },
+          "fields": {
+            "message": {
+              "label": "Error message",
+              "placeholder": "Message reported when the run fails"
+            },
+            "errorType": {
+              "label": "Error type"
+            }
+          }
+        },
         "execute_sub_workflow": {
           "name": "Execute Sub-workflow",
           "description": "Run a child workflow and await its result boundary.",
@@ -636,7 +876,7 @@
         },
         "delay": {
           "name": "Delay",
-          "description": "Pauses execution for the configured duration (in milliseconds), then forwards the input unchanged.",
+          "description": "Pauses execution until the configured duration, date, or webhook resume, then forwards the input (or the resume payload) unchanged.",
           "ports": {
             "input": {
               "value": {
@@ -644,6 +884,14 @@
               },
               "timeoutMs": {
                 "label": "Timeout (ms)"
+              },
+              "resumeOn": {
+                "label": "Resume on",
+                "placeholder": "duration, date, or webhook"
+              },
+              "resumeAt": {
+                "label": "Resume at",
+                "placeholder": "ISO date/timestamp used by date mode"
               }
             },
             "output": {
@@ -655,6 +903,14 @@
           "fields": {
             "timeoutMs": {
               "label": "Timeout (ms)"
+            },
+            "resumeOn": {
+              "label": "Resume on",
+              "placeholder": "duration, date, or webhook"
+            },
+            "resumeAt": {
+              "label": "Resume at",
+              "placeholder": "ISO date/timestamp used by date mode"
             }
           }
         },
@@ -702,8 +958,8 @@
           }
         },
         "log": {
-          "name": "Log",
-          "description": "Logs the input value to the execution logger and forwards it unchanged.",
+          "name": "Flow Log",
+          "description": "Inline flow log: writes the input value to the run log at a configurable level and forwards it unchanged.",
           "ports": {
             "input": {
               "value": {
@@ -736,7 +992,7 @@
         },
         "utility_log": {
           "name": "Utility Log",
-          "description": "Logs the input value to the run's ctx.logger at a configurable level and forwards it unchanged.",
+          "description": "General-purpose utility log: writes the input value to the run log at a configurable level and forwards it unchanged.",
           "ports": {
             "input": {
               "value": {
@@ -766,12 +1022,61 @@
               "placeholder": "info, warn, error, ..."
             }
           }
+        },
+        "debug": {
+          "name": "Debug",
+          "description": "Structured, opt-in debug output: when enabled, emits a JSON-safe debug record to the run log at the configured level and on the debug output, and always forwards the input on value.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Value"
+              },
+              "enabled": {
+                "label": "Enabled"
+              },
+              "label": {
+                "label": "Label"
+              },
+              "level": {
+                "label": "Level"
+              },
+              "includeValue": {
+                "label": "Include value"
+              }
+            },
+            "output": {
+              "value": {
+                "label": "Value"
+              },
+              "debug": {
+                "label": "Debug record"
+              }
+            }
+          },
+          "fields": {
+            "enabled": {
+              "label": "Enabled",
+              "placeholder": "Emit structured debug output"
+            },
+            "label": {
+              "label": "Label",
+              "placeholder": "Debug label"
+            },
+            "level": {
+              "label": "Level",
+              "placeholder": "debug, info, warn, error"
+            },
+            "includeValue": {
+              "label": "Include value",
+              "placeholder": "Include the input value in the debug record"
+            }
+          }
         }
       },
       "loop": {
         "foreach": {
           "name": "Foreach loop",
-          "description": "Iterates over an array input and executes the body once per item (or per slice of items).",
+          "description": "Iterates over an array input and executes the body once per item (or per slice of items). The loop body and iteration options are structural: configured as parameters, not data-flow values.",
           "ports": {
             "input": {
               "items": {
@@ -839,9 +1144,82 @@
             }
           }
         },
+        "batches": {
+          "name": "Split in batches",
+          "description": "Splits the input array into fixed-size batches, runs the loop body once per batch, then emits the terminal done branch. The batch size and loop body are structural: configured as parameters, not data-flow values.",
+          "ports": {
+            "input": {
+              "items": {
+                "label": "Items",
+                "placeholder": "Array to split into batches"
+              },
+              "batchSize": {
+                "label": "Batch size",
+                "placeholder": "Items per batch (default 1)"
+              },
+              "state": {
+                "label": "State",
+                "placeholder": "Initial state"
+              }
+            },
+            "output": {
+              "done": {
+                "label": "Done"
+              },
+              "results": {
+                "label": "Results"
+              },
+              "completed": {
+                "label": "Completed"
+              },
+              "iterations": {
+                "label": "Iterations"
+              },
+              "broken": {
+                "label": "Broken"
+              },
+              "state": {
+                "label": "State"
+              },
+              "batch": {
+                "label": "Batch"
+              }
+            },
+            "connection": {
+              "loop": {
+                "label": "Loop body"
+              }
+            }
+          },
+          "fields": {
+            "items": {
+              "label": "Items",
+              "placeholder": "Array to split into batches"
+            },
+            "batchSize": {
+              "label": "Batch size",
+              "placeholder": "Items per batch (default 1)"
+            },
+            "maxIterations": {
+              "label": "Max iterations"
+            },
+            "condition": {
+              "label": "Condition"
+            },
+            "itemPort": {
+              "label": "Item port"
+            },
+            "resultPort": {
+              "label": "Result port"
+            },
+            "statePort": {
+              "label": "State port"
+            }
+          }
+        },
         "while": {
           "name": "While loop",
-          "description": "Repeats the body while the condition is true (pre-condition).",
+          "description": "Repeats the body while the condition is true (pre-condition). The loop body and iteration options are structural: configured as parameters, not data-flow values.",
           "ports": {
             "input": {
               "state": {
@@ -890,7 +1268,7 @@
         },
         "until": {
           "name": "Until loop",
-          "description": "Repeats the body until the condition is true (post-condition, runs at least once).",
+          "description": "Repeats the body until the condition is true (post-condition, runs at least once). The loop body and iteration options are structural: configured as parameters, not data-flow values.",
           "ports": {
             "input": {
               "state": {
@@ -1128,6 +1506,11 @@
               "hook": {
                 "label": "Hook"
               }
+            },
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
             }
           }
         },
@@ -1156,6 +1539,11 @@
               "reason": {
                 "label": "Reason"
               }
+            },
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
             }
           }
         },
@@ -1183,6 +1571,11 @@
             "hooks": {
               "hook": {
                 "label": "Hook"
+              }
+            },
+            "input": {
+              "value": {
+                "label": "Input value"
               }
             }
           }
@@ -1265,6 +1658,60 @@
             }
           }
         },
+        "workspace": {
+          "name": "Workspace",
+          "description": "Supplies a first-class Mastra workspace (filesystem and sandbox) to the agent's workspace zone.",
+          "fields": {
+            "workspaceId": {
+              "label": "Persisted workspace id"
+            },
+            "name": {
+              "label": "Name"
+            },
+            "description": {
+              "label": "Description"
+            },
+            "basePath": {
+              "label": "Filesystem base path"
+            },
+            "contained": {
+              "label": "Contain filesystem access"
+            },
+            "readOnly": {
+              "label": "Read-only filesystem"
+            },
+            "allowedPaths": {
+              "label": "Allowed paths"
+            },
+            "workingDirectory": {
+              "label": "Sandbox working directory"
+            },
+            "isolation": {
+              "label": "Sandbox isolation"
+            },
+            "timeoutMs": {
+              "label": "Sandbox timeout (ms)"
+            },
+            "envRefs": {
+              "label": "Sandbox environment secret references"
+            },
+            "metadata": {
+              "label": "Metadata"
+            }
+          },
+          "ports": {
+            "output": {
+              "resource": {
+                "label": "Workspace resource"
+              }
+            },
+            "workspace": {
+              "workspace": {
+                "label": "Workspace"
+              }
+            }
+          }
+        },
         "scorer": {
           "name": "Scorer",
           "description": "Supplies one configured scorer to the agent's scorers zone.",
@@ -1316,6 +1763,163 @@
             }
           }
         },
+        "knowledge": {
+          "name": "Knowledge",
+          "description": "Supplies a configured mastra knowledge base (document chunking, embedding, and vector-store lifecycle) to the agent's knowledge zone.",
+          "fields": {
+            "knowledgeBaseId": {
+              "label": "Knowledge base id"
+            },
+            "name": {
+              "label": "Name"
+            },
+            "description": {
+              "label": "Description"
+            },
+            "provider": {
+              "label": "Provider"
+            },
+            "indexName": {
+              "label": "Index name"
+            },
+            "dimension": {
+              "label": "Dimension"
+            },
+            "metric": {
+              "label": "Metric"
+            },
+            "chunkSize": {
+              "label": "Chunk size"
+            },
+            "chunkOverlap": {
+              "label": "Chunk overlap"
+            },
+            "splitter": {
+              "label": "Splitter"
+            },
+            "embeddingProvider": {
+              "label": "Embedding provider"
+            },
+            "embeddingModel": {
+              "label": "Embedding model"
+            },
+            "topK": {
+              "label": "Top K"
+            },
+            "metadata": {
+              "label": "Metadata"
+            }
+          },
+          "ports": {
+            "input": {
+              "documents": {
+                "label": "Documents"
+              },
+              "query": {
+                "label": "Query"
+              },
+              "filter": {
+                "label": "Filter"
+              }
+            },
+            "output": {
+              "resource": {
+                "label": "Knowledge resource"
+              },
+              "inserted": {
+                "label": "Inserted ids"
+              },
+              "documentIds": {
+                "label": "Document ids"
+              },
+              "chunks": {
+                "label": "Chunks"
+              },
+              "results": {
+                "label": "Results"
+              }
+            },
+            "knowledge": {
+              "knowledge": {
+                "label": "Knowledge"
+              }
+            }
+          }
+        },
+        "a2a": {
+          "name": "A2A agent",
+          "description": "Binds an external Agent-to-Agent (A2A) agent. Connect it to an agent's Sub-agents zone; the supervisor delegates to it over the A2A protocol. An unbound or unreachable external agent fails closed.",
+          "fields": {
+            "a2aAgentId": {
+              "label": "A2A agent id"
+            },
+            "name": {
+              "label": "Name"
+            },
+            "description": {
+              "label": "Description"
+            },
+            "url": {
+              "label": "Agent url"
+            },
+            "protocolVersion": {
+              "label": "Protocol version"
+            },
+            "cardPath": {
+              "label": "Agent card path"
+            },
+            "credentials": {
+              "label": "Credentials mode"
+            },
+            "timeoutMs": {
+              "label": "Timeout (ms)"
+            },
+            "retries": {
+              "label": "Retries"
+            },
+            "allowPrivateHosts": {
+              "label": "Allow private hosts"
+            },
+            "metadata": {
+              "label": "Metadata"
+            }
+          },
+          "ports": {
+            "input": {
+              "message": {
+                "label": "Message"
+              },
+              "taskId": {
+                "label": "Task id"
+              },
+              "cancel": {
+                "label": "Cancel task"
+              }
+            },
+            "output": {
+              "resource": {
+                "label": "A2A resource"
+              },
+              "task": {
+                "label": "Task"
+              },
+              "message": {
+                "label": "Message"
+              },
+              "taskId": {
+                "label": "Task id"
+              },
+              "state": {
+                "label": "Task state"
+              }
+            },
+            "a2a": {
+              "parent": {
+                "label": "Parent agent"
+              }
+            }
+          }
+        },
         "memory": {
           "name": "Memory",
           "description": "Supplies a configured mastra memory (conversation history, semantic recall, working memory) to the agent's memory zone.",
@@ -1325,6 +1929,9 @@
             },
             "memoryId": {
               "label": "Memory id"
+            },
+            "memoryConfigId": {
+              "label": "Memory config id"
             },
             "threadId": {
               "label": "Thread id",
@@ -1342,6 +1949,9 @@
             "workingMemoryTemplate": {
               "label": "Working memory template",
               "placeholder": "Working memory template, e.g. User name: {{name}}"
+            },
+            "workingMemoryEnabled": {
+              "label": "Working memory enabled"
             },
             "generateTitle": {
               "label": "Generate titles"
@@ -1380,6 +1990,9 @@
           "fields": {
             "memories": {
               "label": "Memory ids"
+            },
+            "memoryConfigId": {
+              "label": "Memory config id"
             }
           },
           "ports": {
@@ -2810,6 +3423,138 @@
         }
       },
       "io": {
+        "browser": {
+          "name": "Browser",
+          "description": "Automates a browser: navigate pages, click, type, wait, evaluate, and capture snapshots or screenshots. Uses the reusable integrations browser service and fails closed when no browser provider is bound.",
+          "fields": {
+            "browserId": {
+              "label": "Persisted browser profile id"
+            },
+            "name": {
+              "label": "Name"
+            },
+            "description": {
+              "label": "Description"
+            },
+            "provider": {
+              "label": "Provider"
+            },
+            "headless": {
+              "label": "Headless"
+            },
+            "viewportWidth": {
+              "label": "Viewport width"
+            },
+            "viewportHeight": {
+              "label": "Viewport height"
+            },
+            "viewportWindow": {
+              "label": "Use window viewport"
+            },
+            "timeout": {
+              "label": "Timeout (ms)"
+            },
+            "scope": {
+              "label": "Browser scope"
+            },
+            "cdpUrl": {
+              "label": "CDP url"
+            },
+            "executablePath": {
+              "label": "Browser executable path"
+            },
+            "profilePath": {
+              "label": "Chrome profile path"
+            },
+            "locale": {
+              "label": "Locale"
+            },
+            "timezone": {
+              "label": "Timezone"
+            },
+            "userAgent": {
+              "label": "User agent"
+            },
+            "allowPrivateHosts": {
+              "label": "Allow private hosts"
+            },
+            "metadata": {
+              "label": "Metadata"
+            },
+            "action": {
+              "label": "Action"
+            },
+            "includeText": {
+              "label": "Include page text"
+            },
+            "includeHtml": {
+              "label": "Include page HTML"
+            },
+            "fullPage": {
+              "label": "Full page screenshot"
+            },
+            "waitState": {
+              "label": "Wait state"
+            },
+            "keepAlive": {
+              "label": "Keep browser open"
+            }
+          },
+          "ports": {
+            "input": {
+              "url": {
+                "label": "Url"
+              },
+              "selector": {
+                "label": "Selector"
+              },
+              "value": {
+                "label": "Value"
+              },
+              "key": {
+                "label": "Key"
+              },
+              "values": {
+                "label": "Values"
+              },
+              "expression": {
+                "label": "Expression"
+              },
+              "cookies": {
+                "label": "Cookies"
+              }
+            },
+            "output": {
+              "resource": {
+                "label": "Browser resource"
+              },
+              "status": {
+                "label": "Status"
+              },
+              "url": {
+                "label": "Url"
+              },
+              "title": {
+                "label": "Title"
+              },
+              "tabs": {
+                "label": "Tabs"
+              },
+              "snapshot": {
+                "label": "Snapshot"
+              },
+              "screenshot": {
+                "label": "Screenshot"
+              },
+              "result": {
+                "label": "Result"
+              },
+              "cookies": {
+                "label": "Cookies"
+              }
+            }
+          }
+        },
         "extract_from_file": {
           "name": "Extract from File",
           "description": "Extract structured data from a file payload.",
@@ -3019,7 +3764,7 @@
         "common": {
           "fields": {
             "credentialRef": {
-              "label": "Credential reference"
+              "label": "Credential reference (configured, not a wireable port)"
             }
           }
         },
@@ -3047,6 +3792,13 @@
             },
             "baseUrl": {
               "label": "Base URL"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
             }
           }
         },
@@ -3099,6 +3851,13 @@
             "baseUrl": {
               "label": "Base URL"
             }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
           }
         },
         "spreadsheet_file": {
@@ -3133,6 +3892,13 @@
               "label": "File name",
               "placeholder": "e.g. report.xlsx"
             }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
           }
         },
         "graphql": {
@@ -3153,6 +3919,13 @@
             },
             "operationName": {
               "label": "Operation name"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
             }
           }
         },
@@ -3587,6 +4360,13 @@
             "baseUrl": {
               "label": "Base URL"
             }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
           }
         },
         "confluence": {
@@ -3622,6 +4402,13 @@
             },
             "baseUrl": {
               "label": "Base URL"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
             }
           }
         },
@@ -3665,6 +4452,13 @@
             "baseUrl": {
               "label": "Base URL"
             }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
           }
         },
         "google_docs": {
@@ -3698,6 +4492,13 @@
             "baseUrl": {
               "label": "Base URL"
             }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
           }
         },
         "microsoft_sharepoint": {
@@ -3730,6 +4531,13 @@
             },
             "baseUrl": {
               "label": "Base URL"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
             }
           }
         },
@@ -3784,6 +4592,66 @@
             },
             "baseUrl": {
               "label": "Base URL"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
+          }
+        },
+        "compression": {
+          "name": "Compression",
+          "description": "Compress and extract gzip, zip, tar, and tar.gz archives, streaming files through the binary store.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Optional input"
+              },
+              "files": {
+                "label": "Files"
+              }
+            },
+            "output": {
+              "result": {
+                "label": "Archive or file"
+              },
+              "fileName": {
+                "label": "File name"
+              },
+              "mimeType": {
+                "label": "MIME type"
+              },
+              "bytes": {
+                "label": "Byte length"
+              },
+              "entries": {
+                "label": "Archive entries"
+              }
+            }
+          },
+          "fields": {
+            "operation": {
+              "label": "Operation"
+            },
+            "format": {
+              "label": "Format"
+            },
+            "fileName": {
+              "label": "Output file name",
+              "placeholder": "archive.zip"
+            },
+            "entry": {
+              "label": "Archive entry",
+              "placeholder": "path/inside/archive"
+            },
+            "level": {
+              "label": "Compression level (0-9)"
+            },
+            "encoding": {
+              "label": "Input encoding"
             }
           }
         }
@@ -3853,7 +4721,7 @@
               "label": "Expires in (seconds)"
             },
             "credentialRef": {
-              "label": "Credential reference"
+              "label": "Credential reference (configured, not a wireable port)"
             },
             "bucket": {
               "label": "Bucket"
@@ -3886,15 +4754,36 @@
         },
         "postgres": {
           "name": "PostgreSQL",
-          "description": "Run SQL against a PostgreSQL database and return the result rows."
+          "description": "Run SQL against a PostgreSQL database and return the result rows.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
+          }
         },
         "my_sql": {
           "name": "MySQL",
-          "description": "Run SQL against a MySQL database and return the result rows."
+          "description": "Run SQL against a MySQL database and return the result rows.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
+          }
         },
         "microsoft_sql": {
           "name": "Microsoft SQL Server",
-          "description": "Run SQL against a Microsoft SQL Server database and return the result rows."
+          "description": "Run SQL against a Microsoft SQL Server database and return the result rows.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
+          }
         },
         "redis": {
           "name": "Redis",
@@ -3943,19 +4832,47 @@
         },
         "s3": {
           "name": "S3",
-          "description": "Read, write, list, copy, or delete objects in an S3-compatible bucket."
+          "description": "Read, write, list, copy, or delete objects in an S3-compatible bucket. `core.storage.awsS3` is the AWS-branded alias of this kind: same implementation and ports, different palette presentation.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
+          }
         },
         "aws_s3": {
           "name": "AWS S3",
-          "description": "Read, write, list, copy, or delete objects in an Amazon S3 bucket."
+          "description": "AWS-branded alias of `core.storage.s3`: read, write, list, copy, or delete objects in an Amazon S3 bucket. Same implementation and ports as S3; differs only in palette presentation.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
+          }
         },
         "google_cloud_storage": {
           "name": "Google Cloud Storage",
-          "description": "Read, write, list, copy, or delete objects in a Google Cloud Storage bucket."
+          "description": "Read, write, list, copy, or delete objects in a Google Cloud Storage bucket.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
+          }
         },
         "azure_storage": {
           "name": "Azure Storage",
-          "description": "Read, write, list, copy, or delete blobs in an Azure Storage container."
+          "description": "Read, write, list, copy, or delete blobs in an Azure Storage container.",
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
+          }
         },
         "rabbitmq": {
           "name": "RabbitMQ",
@@ -4016,7 +4933,7 @@
         "common": {
           "fields": {
             "credentialRef": {
-              "label": "Credential reference"
+              "label": "Credential reference (configured, not a wireable port)"
             },
             "title": {
               "label": "Title"
@@ -4081,6 +4998,13 @@
             "namedCurve": {
               "label": "Named curve"
             }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
           }
         },
         "jwt": {
@@ -4105,6 +5029,13 @@
             "clockToleranceSeconds": {
               "label": "Clock tolerance (seconds)"
             }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
           }
         },
         "execute_command": {
@@ -4125,6 +5056,13 @@
             },
             "failOnError": {
               "label": "Fail on error"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
             }
           }
         },
@@ -4156,6 +5094,163 @@
             "encoding": {
               "label": "Encoding"
             }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
+          }
+        },
+        "totp": {
+          "name": "TOTP",
+          "description": "Generate or verify time-based one-time passwords and mint authenticator secrets.",
+          "fields": {
+            "operation": {
+              "label": "Operation"
+            },
+            "digits": {
+              "label": "Digits"
+            },
+            "period": {
+              "label": "Period (seconds)"
+            },
+            "algorithm": {
+              "label": "Algorithm"
+            },
+            "token": {
+              "label": "Token"
+            },
+            "window": {
+              "label": "Verification window"
+            },
+            "issuer": {
+              "label": "Issuer"
+            },
+            "account": {
+              "label": "Account"
+            },
+            "secretLength": {
+              "label": "Secret length (bytes)"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
+          }
+        },
+        "ssh": {
+          "name": "SSH",
+          "description": "Run a command on a remote host over SSH.",
+          "fields": {
+            "operation": {
+              "label": "Operation"
+            },
+            "host": {
+              "label": "Host"
+            },
+            "port": {
+              "label": "Port"
+            },
+            "username": {
+              "label": "Username"
+            },
+            "command": {
+              "label": "Command"
+            },
+            "cwd": {
+              "label": "Working directory"
+            },
+            "timeoutMs": {
+              "label": "Timeout (ms)"
+            },
+            "maxOutputBytes": {
+              "label": "Max output bytes"
+            },
+            "env": {
+              "label": "Environment"
+            },
+            "hostFingerprint": {
+              "label": "Host key fingerprint (SHA-256)"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
+          }
+        },
+        "git": {
+          "name": "Git (local)",
+          "description": "Run local repository operations such as clone, commit, pull, and push.",
+          "fields": {
+            "operation": {
+              "label": "Operation"
+            },
+            "directory": {
+              "label": "Directory"
+            },
+            "url": {
+              "label": "Repository URL"
+            },
+            "remote": {
+              "label": "Remote"
+            },
+            "branch": {
+              "label": "Branch"
+            },
+            "ref": {
+              "label": "Ref"
+            },
+            "files": {
+              "label": "Files"
+            },
+            "message": {
+              "label": "Commit message"
+            },
+            "author": {
+              "label": "Author"
+            },
+            "allowEmpty": {
+              "label": "Allow empty commit"
+            },
+            "setUpstream": {
+              "label": "Set upstream"
+            },
+            "rebase": {
+              "label": "Rebase on pull"
+            },
+            "create": {
+              "label": "Create branch"
+            },
+            "all": {
+              "label": "All branches"
+            },
+            "limit": {
+              "label": "Log limit"
+            },
+            "initialBranch": {
+              "label": "Initial branch"
+            },
+            "depth": {
+              "label": "Clone depth"
+            },
+            "env": {
+              "label": "Environment"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
           }
         },
         "github": {
@@ -4176,6 +5271,13 @@
             },
             "assignees": {
               "label": "Assignees"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
             }
           }
         },
@@ -4198,6 +5300,13 @@
             "search": {
               "label": "Search"
             }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
           }
         }
       },
@@ -4205,7 +5314,7 @@
         "common": {
           "fields": {
             "credentialRef": {
-              "label": "Credential reference"
+              "label": "Credential reference (configured, not a wireable port)"
             },
             "from": {
               "label": "From"
@@ -4279,6 +5388,13 @@
             "unfurlMedia": {
               "label": "Unfurl media"
             }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
           }
         },
         "telegram": {
@@ -4324,6 +5440,13 @@
             "baseUrl": {
               "label": "Base URL"
             }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
           }
         },
         "teams": {
@@ -4360,6 +5483,13 @@
             "baseUrl": {
               "label": "Base URL"
             }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
           }
         },
         "gmail": {
@@ -4392,6 +5522,13 @@
             },
             "baseUrl": {
               "label": "Base URL"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
             }
           }
         },
@@ -4434,6 +5571,13 @@
             },
             "baseUrl": {
               "label": "Base URL"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
             }
           }
         },
@@ -4486,6 +5630,13 @@
             "baseUrl": {
               "label": "Base URL"
             }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
+            }
           }
         },
         "whatsapp": {
@@ -4536,6 +5687,13 @@
             },
             "baseUrl": {
               "label": "Base URL"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
             }
           }
         },
@@ -4602,6 +5760,13 @@
             },
             "baseUrl": {
               "label": "Base URL"
+            }
+          },
+          "ports": {
+            "input": {
+              "value": {
+                "label": "Input value"
+              }
             }
           }
         }

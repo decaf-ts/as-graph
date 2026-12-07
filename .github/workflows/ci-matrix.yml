@@ -1,0 +1,260 @@
+name: "CI Matrix (as-graph)"
+
+# P0-02 — explicit CI matrix for @decaf-ts/as-graph.
+#
+# Every suite the P0/P1 test strategy names is its own job/leg:
+#   unit, integration-standard, integration-mastra, integration-dagster,
+#   integration-backend, e2e, dist, lint/build.
+#
+# Two lanes, always labelled in the job name:
+#   - `[stub]`  deterministic suite. Local Docker services are real (the
+#               `prepare-it-tests` matrix), but external SaaS vendor tests stay
+#               credential-gated and report as honest SKIPs (never fake-green).
+#   - `[live]`  credential-gated matrix leg. It is skipped unless the
+#               `AS_GRAPH_LIVE_CREDENTIALS` repository variable is `true` (or a
+#               manual dispatch sets `live_credentials: true`) AND at least one
+#               live credential secret is configured. A live job must never run
+#               with no credentials, and a skipped live job is not proof of
+#               vendor behaviour.
+#
+# The existing `jest-coverage.yaml` caller remains the PR build/test/coverage
+# gate; this workflow is the explicit per-suite matrix requested by P0-02 and
+# is safe to dispatch without a pull request (OD12 single tree).
+
+on:
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+    inputs:
+      live_credentials:
+        description: "Run the credential-gated LIVE matrix leg. Same as setting AS_GRAPH_LIVE_CREDENTIALS=true."
+        required: false
+        type: boolean
+        default: false
+      node_version:
+        description: "Node.js version for every job."
+        required: false
+        type: string
+        default: "24"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-matrix-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: ${{ inputs.node_version || '24' }}
+
+jobs:
+  # Decide whether the LIVE lane may run. The gate is data-only: it never reads
+  # or prints a secret value, only compares the explicit switch and checks that
+  # at least one live credential is present so a live run cannot silently
+  # degrade into an all-skip pass.
+  gate:
+    name: "live credential gate"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      live: ${{ steps.gate.outputs.live }}
+      mode: ${{ steps.gate.outputs.mode }}
+    steps:
+      - name: Evaluate credential gate
+        id: gate
+        env:
+          DISPATCH_LIVE: ${{ inputs.live_credentials }}
+          REPO_GATE: ${{ vars.AS_GRAPH_LIVE_CREDENTIALS }}
+          MASTRA_KEY: ${{ secrets.MASTRA_PROVIDER_API_KEY }}
+          PDM_KEY: ${{ secrets.PDM_AI_API_KEY }}
+          GITHUB_IT: ${{ secrets.AS_GRAPH_IT_GITHUB_TOKEN }}
+          GITLAB_IT: ${{ secrets.AS_GRAPH_IT_GITLAB_TOKEN }}
+          SLACK_IT: ${{ secrets.AS_GRAPH_IT_SLACK_BOT_TOKEN }}
+          TELEGRAM_IT: ${{ secrets.AS_GRAPH_IT_TELEGRAM_BOT_TOKEN }}
+          DISCORD_IT: ${{ secrets.AS_GRAPH_IT_DISCORD_BOT_TOKEN }}
+        run: |
+          set -euo pipefail
+          live=false
+          if [ "${REPO_GATE:-}" = "true" ] || [ "${DISPATCH_LIVE:-false}" = "true" ]; then
+            live=true
+          fi
+
+          if [ "$live" = "true" ]; then
+            if [ -z "${MASTRA_KEY:-}" ] && [ -z "${PDM_KEY:-}" ] && \
+               [ -z "${GITHUB_IT:-}" ] && [ -z "${GITLAB_IT:-}" ] && \
+               [ -z "${SLACK_IT:-}" ] && [ -z "${TELEGRAM_IT:-}" ] && \
+               [ -z "${DISCORD_IT:-}" ]; then
+              echo "::error::AS_GRAPH_LIVE_CREDENTIALS is enabled but no live credential secret is set. Configure the live secrets or disable the gate; refusing to run a credential-gated leg with no credentials."
+              exit 1
+            fi
+            echo "mode=live" >> "$GITHUB_OUTPUT"
+            echo "live=true" >> "$GITHUB_OUTPUT"
+            echo "LIVE leg enabled: at least one live credential is present." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "mode=stub" >> "$GITHUB_OUTPUT"
+            echo "live=false" >> "$GITHUB_OUTPUT"
+            echo "LIVE leg skipped: AS_GRAPH_LIVE_CREDENTIALS is not true. Stub lane only; credential-gated vendor tests report as honest SKIPs." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # Build and lint gate. Kept separate so a compile/lint break fails fast and
+  # never looks like a test failure.
+  lint-build:
+    name: "lint/build [stub]"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Set up Node.js and install dependencies
+        uses: decaf-ts/reusable-actions/actions/node-setup@master
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Lint
+        run: npm run lint
+      - name: Build
+        run: npm run build
+      - name: Record mode
+        if: always()
+        run: echo "suite=lint/build mode=stub result=${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+
+  # Explicit per-suite matrix. A matrix leg (not a single fused `test:all`) so
+  # each suite is visible, retryable and independently attributable.
+  suites:
+    name: "${{ matrix.suite }} [stub]"
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: unit
+            command: npm run test:unit:pdf && npm run test:unit
+            needs_services: false
+            needs_build: false
+            timeout: 45
+          - suite: integration-standard
+            command: npm run test:integration:standard
+            needs_services: true
+            needs_build: false
+            timeout: 90
+          - suite: integration-mastra
+            command: npm run test:integration:mastra
+            needs_services: true
+            needs_build: false
+            timeout: 90
+          - suite: integration-dagster
+            command: npm run test:integration:dagster
+            needs_services: false
+            needs_build: false
+            timeout: 60
+          - suite: integration-backend
+            command: npm run test:integration:backend
+            needs_services: true
+            needs_build: false
+            timeout: 90
+          - suite: e2e
+            command: npm run test:e2e
+            needs_services: true
+            needs_build: false
+            timeout: 60
+          - suite: dist
+            command: npm run test:dist
+            needs_services: false
+            needs_build: true
+            timeout: 90
+    steps:
+      - name: Set up Node.js and install dependencies
+        uses: decaf-ts/reusable-actions/actions/node-setup@master
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Build artifacts (dist lane)
+        if: matrix.needs_build
+        run: npm run build
+
+      - name: Prepare local integration services
+        if: matrix.needs_services
+        run: npm run prepare-it-tests
+
+      - name: Run ${{ matrix.suite }} (stub)
+        env:
+          AS_GRAPH_CI_MODE: stub
+        run: ${{ matrix.command }}
+
+      - name: Tear down local integration services
+        if: always() && matrix.needs_services
+        run: npm run teardown-it-tests
+
+      - name: Record mode
+        if: always()
+        run: echo "suite=${{ matrix.suite }} mode=stub result=${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+
+  # Credential-gated LIVE matrix leg. Runs only when `gate` says the credential
+  # switch is on. Credentials are injected only into this job; the stub lane
+  # never references them. Vendor-gated cases that are missing a specific
+  # credential still report as labelled SKIPs.
+  live-suites:
+    name: "live ${{ matrix.suite }} [live]"
+    needs: gate
+    if: needs.gate.outputs.live == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: integration
+            command: npm run test:integration
+            timeout: 120
+          - suite: evals
+            command: npm run test:evals
+            timeout: 60
+    env:
+      AS_GRAPH_CI_MODE: live
+      # Model / observability credentials named in .env.secret.template.
+      MASTRA_PROVIDER_API_KEY: ${{ secrets.MASTRA_PROVIDER_API_KEY }}
+      LANGFUSE_PUBLIC_KEY: ${{ secrets.LANGFUSE_PUBLIC_KEY }}
+      LANGFUSE_SECRET_KEY: ${{ secrets.LANGFUSE_SECRET_KEY }}
+      PDM_AI_API_KEY: ${{ secrets.PDM_AI_API_KEY }}
+      MASTRA_PG_PASSWORD: ${{ secrets.MASTRA_PG_PASSWORD }}
+      MASTRA_PGVECTOR_PASSWORD: ${{ secrets.MASTRA_PGVECTOR_PASSWORD }}
+      MASTRA_REDIS_PASSWORD: ${{ secrets.MASTRA_REDIS_PASSWORD }}
+      # Live SaaS vendor credentials consumed by `credentialGatedIt` cases.
+      AS_GRAPH_IT_AIRTABLE_TOKEN: ${{ secrets.AS_GRAPH_IT_AIRTABLE_TOKEN }}
+      AS_GRAPH_IT_CONFLUENCE_BASE_URL: ${{ secrets.AS_GRAPH_IT_CONFLUENCE_BASE_URL }}
+      AS_GRAPH_IT_DISCORD_BOT_TOKEN: ${{ secrets.AS_GRAPH_IT_DISCORD_BOT_TOKEN }}
+      AS_GRAPH_IT_DISCORD_CHANNEL_ID: ${{ secrets.AS_GRAPH_IT_DISCORD_CHANNEL_ID }}
+      AS_GRAPH_IT_EXCEL_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_EXCEL_ACCESS_TOKEN }}
+      AS_GRAPH_IT_EXCEL_ITEM_ID: ${{ secrets.AS_GRAPH_IT_EXCEL_ITEM_ID }}
+      AS_GRAPH_IT_GITHUB_REPO: ${{ secrets.AS_GRAPH_IT_GITHUB_REPO }}
+      AS_GRAPH_IT_GITHUB_TOKEN: ${{ secrets.AS_GRAPH_IT_GITHUB_TOKEN }}
+      AS_GRAPH_IT_GITLAB_TOKEN: ${{ secrets.AS_GRAPH_IT_GITLAB_TOKEN }}
+      AS_GRAPH_IT_GMAIL_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_GMAIL_ACCESS_TOKEN }}
+      AS_GRAPH_IT_GOOGLE_CALENDAR_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_GOOGLE_CALENDAR_ACCESS_TOKEN }}
+      AS_GRAPH_IT_GOOGLE_DOCS_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_GOOGLE_DOCS_ACCESS_TOKEN }}
+      AS_GRAPH_IT_GOOGLE_SHEETS_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_GOOGLE_SHEETS_ACCESS_TOKEN }}
+      AS_GRAPH_IT_JIRA_BASE_URL: ${{ secrets.AS_GRAPH_IT_JIRA_BASE_URL }}
+      AS_GRAPH_IT_JIRA_TOKEN: ${{ secrets.AS_GRAPH_IT_JIRA_TOKEN }}
+      AS_GRAPH_IT_OUTLOOK_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_OUTLOOK_ACCESS_TOKEN }}
+      AS_GRAPH_IT_SHAREPOINT_ACCESS_TOKEN: ${{ secrets.AS_GRAPH_IT_SHAREPOINT_ACCESS_TOKEN }}
+      AS_GRAPH_IT_SLACK_BOT_TOKEN: ${{ secrets.AS_GRAPH_IT_SLACK_BOT_TOKEN }}
+      AS_GRAPH_IT_TEAMS_WEBHOOK_URL: ${{ secrets.AS_GRAPH_IT_TEAMS_WEBHOOK_URL }}
+      AS_GRAPH_IT_TELEGRAM_BOT_TOKEN: ${{ secrets.AS_GRAPH_IT_TELEGRAM_BOT_TOKEN }}
+      AS_GRAPH_IT_WHATSAPP_TOKEN: ${{ secrets.AS_GRAPH_IT_WHATSAPP_TOKEN }}
+    steps:
+      - name: Set up Node.js and install dependencies
+        uses: decaf-ts/reusable-actions/actions/node-setup@master
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Prepare local integration services
+        run: npm run prepare-it-tests
+
+      - name: Run ${{ matrix.suite }} (live)
+        run: ${{ matrix.command }}
+
+      - name: Tear down local integration services
+        if: always()
+        run: npm run teardown-it-tests
+
+      - name: Record mode
+        if: always()
+        run: echo "suite=${{ matrix.suite }} mode=live result=${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"

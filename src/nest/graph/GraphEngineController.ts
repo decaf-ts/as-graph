@@ -37,6 +37,8 @@ import {
 import { toIsoDateString } from "./servingDates";
 import {
   GRAPH_SERVING_INTERNAL_ERROR_MESSAGE,
+  graphErrorHttpBody,
+  graphErrorHttpStatus,
   logUnmappedGraphServingError,
   type GraphServingErrorCorrelation,
 } from "./servingErrors";
@@ -70,18 +72,22 @@ function graphEngineHttpErrorOf(
   e: unknown,
   correlation: GraphServingErrorCorrelation = {}
 ): HttpException {
-  if (e instanceof GraphExecutionError) {
-    if (e.graphCode === "GRAPH_BACKEND_WORKFLOWS_NOT_SUPPORTED") {
-      return new HttpException(
-        "Graph workflow catalogue is not supported by the selected engine",
-        HttpStatus.NOT_IMPLEMENTED
-      );
-    }
-    logUnmappedGraphServingError("GraphEngineController", e, correlation);
+  if (
+    e instanceof GraphExecutionError &&
+    e.graphCode === "GRAPH_BACKEND_WORKFLOWS_NOT_SUPPORTED"
+  ) {
     return new HttpException(
-      GRAPH_SERVING_INTERNAL_ERROR_MESSAGE,
-      HttpStatus.INTERNAL_SERVER_ERROR
+      {
+        message:
+          "Graph workflow catalogue is not supported by the selected engine",
+        code: "GRAPH_BACKEND_WORKFLOWS_NOT_SUPPORTED",
+      },
+      HttpStatus.NOT_IMPLEMENTED
     );
+  }
+  const graphStatus = graphErrorHttpStatus(e);
+  if (graphStatus !== undefined) {
+    return new HttpException(graphErrorHttpBody(e), graphStatus);
   }
   if (e instanceof NotFoundError) {
     return new NotFoundException(e.message);
@@ -150,7 +156,10 @@ export class GraphEngineController {
         HttpStatus.UNAUTHORIZED
       );
     }
-    if (graphWorkflowOwnerOf(this.requestContext) === undefined) {
+    if (
+      graphWorkflowOwnerOf(this.requestContext, { requireVerified: true }) ===
+      undefined
+    ) {
       throw new HttpException(
         "Graph engine access requires an authenticated user",
         HttpStatus.UNAUTHORIZED

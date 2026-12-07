@@ -342,12 +342,20 @@ describe("GraphRunLifecycle (§4.19 nest row, SAA-516)", () => {
     gates.release(gateKey(runId, "life-cancel-g2"));
     const run = await runService.waitForRun(runId, null);
     expect(run.status).toBe("cancelled");
+    expect(run.status).not.toBe("failed"); // cancellation is not a failure
+    expect(run.error?.name).toBe("GraphRunCancelledError");
     expect(run.error?.code).toBe("GRAPH_RUN_CANCELLED");
 
     const events = await runService.listEvents(runId, 0, null);
     const terminal = terminalEventsOf(events);
     expect(terminal).toHaveLength(1);
     expect(terminal[0].type).toBe(GraphExecutionEventType.WORKFLOW_CANCELLED);
+    // No failure terminal is emitted alongside the cancellation terminal.
+    expect(
+      terminal.some(
+        (event) => event.type === GraphExecutionEventType.WORKFLOW_FAILED
+      )
+    ).toBe(false);
     expect(terminal[0].error?.code).toBe("GRAPH_RUN_CANCELLED");
     expect(events[events.length - 1].type).toBe(
       GraphExecutionEventType.WORKFLOW_CANCELLED

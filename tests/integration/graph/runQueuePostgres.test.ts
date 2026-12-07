@@ -7,6 +7,7 @@
  * adapter an operation user (`createdBy`/`updatedBy`).
  */
 import { jest, describe, it, beforeAll, afterAll } from "@jest/globals";
+import { randomUUID } from "node:crypto";
 import { createTypeormGraphAdapter } from "../../../src/typeorm";
 import { assertDistributedRuns } from "./distributedRunHarness";
 
@@ -18,8 +19,21 @@ const live = DRAGONFLY && POSTGRES ? describe : describe.skip;
 
 live("distributed runs with the TaskEngine queue on Postgres", () => {
   let adapter: Awaited<ReturnType<typeof createTypeormGraphAdapter>> | undefined;
+  let busAdapter: { initialize(): Promise<void>; shutdown(): Promise<void> } | undefined;
 
   beforeAll(async () => {
+    // The Dragonfly bus imports `@decaf-ts/integrations/redis`, whose adapter
+    // module makes the Redis flavour current. Register a real Redis adapter
+    // first so `Adapter.get("redis")` resolves instead of throwing
+    // `No Adapter registered under redis`; the TaskEngine itself still runs on
+    // the Postgres adapter created (and made current) below.
+    const { RedisAdapter } = await import("@decaf-ts/integrations/redis");
+    busAdapter = new RedisAdapter(
+      { url: DRAGONFLY as string, prefix: `graph-it-bus-${randomUUID()}` },
+      `graph-it-bus-${randomUUID()}`
+    ) as unknown as typeof busAdapter;
+    await busAdapter.initialize();
+
     adapter = await createTypeormGraphAdapter({
       dataSource: {
         type: "postgres",
@@ -34,6 +48,7 @@ live("distributed runs with the TaskEngine queue on Postgres", () => {
   afterAll(async () => {
     // TaskEngineGraphRunQueue borrows this adapter, so the suite owns its pool.
     await adapter?.shutdown();
+    await busAdapter?.shutdown();
   });
 
   it("TaskEngine on Postgres", async () => {

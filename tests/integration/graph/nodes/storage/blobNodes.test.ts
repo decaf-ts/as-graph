@@ -37,23 +37,35 @@ jest.setTimeout(90000);
 const namespace = uniqueName("saa1032-blob");
 
 /**
- * fake-gcs-server 1.49.3 ignores `-public-host` when building the resumable
- * upload `Location`, so a misconfigured emulator advertises an unreachable
- * `0.0.0.0:4443` URL. Probe the emulator once and skip the GCS block with an
- * explicit reason instead of reporting a fake failure; once the compose file
- * uses `-external-url` the block runs automatically.
+ * Proves the emulator supports the exact upload path `GcsBlobStoreService.put`
+ * uses — initiate a resumable session, PUT the body to the advertised
+ * `Location`, read it back, and delete it — before running the GCS block.
+ *
+ * The earlier probe only checked that the `Location` host was reachable; a
+ * mismatched/broken emulator could still answer the PUT with a 500, which
+ * surfaced as an `Unexpected Gaxios Error` and a red suite. A full round-trip
+ * gate fails/skips with a precise reason instead of a misleading vendor
+ * failure. This is an explicit gate (the reason is logged), not a silent skip;
+ * it runs the block whenever the emulator and endpoint wiring are healthy.
  */
-const gcsUploadsReachable = (() => {
+function probeGcsUpload(): { ok: boolean; reason: string } {
   const endpoint = `http://${ENDPOINTS.gcs.host}:${ENDPOINTS.gcs.port}`;
+  const bucket = ENDPOINTS.gcs.bucket;
+  const objectName = `${namespace}/probe.txt`;
+  const encoded = encodeURIComponent(objectName);
+  let step = "initiate resumable upload";
   try {
-    const response = execFileSync(
+    const init = execFileSync(
       "curl",
       [
-        "-s",
-        "-i",
+        "-sS",
+        "-D",
+        "-",
+        "-o",
+        "/dev/null",
         "-X",
         "POST",
-        `${endpoint}/upload/storage/v1/b/${ENDPOINTS.gcs.bucket}/o?uploadType=resumable&name=${namespace}%2Fprobe.txt`,
+        `${endpoint}/upload/storage/v1/b/${bucket}/o?uploadType=resumable&name=${encoded}`,
         "-H",
         "Content-Type: application/json",
         "-d",
@@ -61,18 +73,65 @@ const gcsUploadsReachable = (() => {
       ],
       { encoding: "utf8", timeout: 5000 }
     );
-    const location = /^location:\s*(.+)$/im.exec(response)?.[1]?.trim();
-    if (!location) return false;
+    const location = /^location:\s*(.+)$/im.exec(init)?.[1]?.trim();
+    if (!location) {
+      return { ok: false, reason: `${step}: no resumable upload Location header` };
+    }
     const advertised = new URL(location);
-    return (
-      advertised.host === `${ENDPOINTS.gcs.host}:${ENDPOINTS.gcs.port}`
-    );
-  } catch {
-    return false;
-  }
-})();
+    if (advertised.host !== `${ENDPOINTS.gcs.host}:${ENDPOINTS.gcs.port}`) {
+      return {
+        ok: false,
+        reason: `${step}: emulator advertises unreachable ${advertised.origin} (expected ${endpoint})`,
+      };
+    }
 
-const gcsDescribe = gcsUploadsReachable ? describe : describe.skip;
+    step = "complete resumable upload (PUT)";
+    execFileSync(
+      "curl",
+      [
+        "-sS",
+        "-f",
+        "-X",
+        "PUT",
+        location,
+        "-H",
+        "Content-Type: text/plain",
+        "--data-binary",
+        "probe",
+      ],
+      { encoding: "utf8", timeout: 5000 }
+    );
+
+    step = "read uploaded object";
+    const body = execFileSync(
+      "curl",
+      ["-sS", "-f", `${endpoint}/storage/v1/b/${bucket}/o/${encoded}?alt=media`],
+      { encoding: "utf8", timeout: 5000 }
+    );
+    if (body !== "probe") {
+      return { ok: false, reason: `${step}: unexpected body ${JSON.stringify(body)}` };
+    }
+
+    step = "delete probe object";
+    execFileSync(
+      "curl",
+      ["-sS", "-f", "-X", "DELETE", `${endpoint}/storage/v1/b/${bucket}/o/${encoded}`],
+      { encoding: "utf8", timeout: 5000 }
+    );
+    return { ok: true, reason: "" };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `${step}: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+const gcsProbe = probeGcsUpload();
+if (!gcsProbe.ok) {
+  console.warn(`blobNodes GCS block skipped: ${gcsProbe.reason}`);
+}
+const gcsDescribe = gcsProbe.ok ? describe : describe.skip;
 
 function s3Client(): S3Client {
   return new S3Client({

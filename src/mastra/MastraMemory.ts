@@ -52,6 +52,18 @@ import {
   isGraphCredentialReference,
   type GraphCredentialReference,
 } from "../shared/graph/catalog/GraphCredentialReference";
+import {
+  mergeGraphMemoryConfig,
+  normalizeGraphMemoryConfig,
+  graphMemoryConfigFromParameters,
+  type GraphMemoryConfig,
+} from "../engine/memory/GraphMemoryConfig";
+import {
+  GraphMemoryService,
+  type GraphMemoryServiceOptions,
+} from "../engine/memory/GraphMemoryService";
+import type { GraphMemoryModel } from "../engine/memory/GraphMemoryModel";
+import type { GraphMemoryScope } from "../engine/memory/GraphMemoryScope";
 import { GraphExecutionError } from "../engine/errors/GraphExecutionError";
 import {
   GRAPH_MASTRA_MEMORY_PROVIDER_UNKNOWN,
@@ -182,8 +194,21 @@ export function isMastraNativeMemoryProvider(
 export interface MastraMemoryConfig {
   /** The selected storage provider. */
   provider: MastraMemoryProvider;
+  /**
+   * True when `provider` was defaulted because the authored node omitted it.
+   * A persisted `memoryConfigId` then keeps the stored provider instead of
+   * being overridden by the baseline default.
+   */
+  providerDefaulted?: boolean;
   /** Optional memory id (defaults to the provider). */
   id?: string;
+  /**
+   * Reference to a persisted `GraphMemoryConfig` row. When set, the stored
+   * configuration is loaded and these inline fields override it before the
+   * live memory is built. `id` stays the backend memory id; this is the
+   * persistence reference.
+   */
+  memoryConfigId?: string;
   /** The conversation thread id the agent's invocations bind to. */
   threadId?: string;
   /** The resource id scoping resource-level memory (working memory scope). */
@@ -197,6 +222,11 @@ export interface MastraMemoryConfig {
    * enables mastra working memory with this template.
    */
   workingMemoryTemplate?: string;
+  /**
+   * Whether working memory is enabled when no template is configured. A
+   * configured template always enables working memory.
+   */
+  workingMemoryEnabled?: boolean;
   /** Whether mastra generates thread titles (mastra `generateTitle`). */
   generateTitle?: boolean;
   /**
@@ -281,19 +311,115 @@ export function mastraMemoryConfigOf(
   // A memory node may omit `provider`; the baseline is mastra's in-memory
   // store. An unknown provider is never defaulted — it stays invalid so the
   // caller fails closed instead of fabricating a memory backend.
-  const withProvider =
-    candidate["provider"] === undefined
-      ? { ...candidate, provider: "memory" }
-      : candidate;
+  const providerDefaulted = candidate["provider"] === undefined;
+  const withProvider = providerDefaulted
+    ? { ...candidate, provider: "memory" }
+    : candidate;
   if (!isMastraMemoryConfig(withProvider)) return undefined;
   // Flat node-parameter shape: the flat `memoryId` handle maps onto the
   // canonical config `id` so descriptors and the backend `memories` map
-  // resolve by the configured id. A copy is returned so the node instance's
+  // resolve by the configured id. A persisted `memoryConfigId` reference is
+  // carried through untouched. A copy is returned so the node instance's
   // parameters are never mutated.
-  if (withProvider.id === undefined && typeof withProvider.memoryId === "string") {
-    return { ...withProvider, id: withProvider.memoryId };
-  }
-  return withProvider;
+  const id =
+    withProvider.id === undefined && typeof withProvider.memoryId === "string"
+      ? withProvider.memoryId
+      : withProvider.id;
+  const memoryConfigId =
+    nonEmptyText(withProvider["memoryConfigId"]) ??
+    nonEmptyText(withProvider["memory_config_id"]) ??
+    nonEmptyText(withProvider["memoryRefId"]);
+  return {
+    ...withProvider,
+    ...(id !== undefined ? { id } : {}),
+    ...(memoryConfigId ? { memoryConfigId } : {}),
+    ...(providerDefaulted ? { providerDefaulted: true } : {}),
+  };
+}
+
+/**
+ * Converts a first-class {@link GraphMemoryConfig} into the mastra memory
+ * config the resolver consumes. Both shapes share the canonical fields; this
+ * preserves the persisted-reference `memoryConfigId` and normalizes the rest.
+ */
+export function mastraMemoryConfigFromGraphMemory(
+  config: GraphMemoryConfig
+): MastraMemoryConfig {
+  const normalized = normalizeGraphMemoryConfig(config);
+  return {
+    provider: (normalized.provider ??
+      "memory") as MastraMemoryProvider,
+    ...(normalized.id ? { id: normalized.id } : {}),
+    ...(normalized.memoryConfigId
+      ? { memoryConfigId: normalized.memoryConfigId }
+      : {}),
+    ...(normalized.threadId ? { threadId: normalized.threadId } : {}),
+    ...(normalized.resourceId ? { resourceId: normalized.resourceId } : {}),
+    ...(normalized.lastMessages !== undefined
+      ? { lastMessages: normalized.lastMessages }
+      : {}),
+    ...(normalized.semanticRecall !== undefined
+      ? { semanticRecall: normalized.semanticRecall }
+      : {}),
+    ...(normalized.workingMemoryTemplate
+      ? { workingMemoryTemplate: normalized.workingMemoryTemplate }
+      : {}),
+    ...(normalized.workingMemoryEnabled !== undefined
+      ? { workingMemoryEnabled: normalized.workingMemoryEnabled }
+      : {}),
+    ...(normalized.generateTitle !== undefined
+      ? { generateTitle: normalized.generateTitle }
+      : {}),
+    ...(normalized.memoryOptions
+      ? { memoryOptions: { ...normalized.memoryOptions } }
+      : {}),
+    ...(normalized.connection
+      ? { connection: { ...normalized.connection } }
+      : {}),
+    ...(normalized.credentialKey
+      ? { credentialKey: normalized.credentialKey }
+      : {}),
+    ...(normalized.credentialRef
+      ? { credentialRef: normalized.credentialRef }
+      : {}),
+  };
+}
+
+/**
+ * Converts a mastra memory config into the first-class {@link GraphMemoryConfig}
+ * shape used for persistence/reference merging.
+ */
+export function graphMemoryConfigFromMastraMemory(
+  config: MastraMemoryConfig
+): GraphMemoryConfig {
+  return {
+    provider: config.provider,
+    ...(config.id ? { id: config.id } : {}),
+    ...(config.memoryConfigId ? { memoryConfigId: config.memoryConfigId } : {}),
+    ...(config.threadId ? { threadId: config.threadId } : {}),
+    ...(config.resourceId ? { resourceId: config.resourceId } : {}),
+    ...(config.lastMessages !== undefined
+      ? { lastMessages: config.lastMessages }
+      : {}),
+    ...(config.semanticRecall !== undefined
+      ? { semanticRecall: config.semanticRecall }
+      : {}),
+    ...(config.workingMemoryTemplate
+      ? { workingMemoryTemplate: config.workingMemoryTemplate }
+      : {}),
+    ...(config.workingMemoryEnabled !== undefined
+      ? { workingMemoryEnabled: config.workingMemoryEnabled }
+      : {}),
+    ...(config.generateTitle !== undefined
+      ? { generateTitle: config.generateTitle }
+      : {}),
+    ...(config.memoryOptions
+      ? { memoryOptions: { ...config.memoryOptions } }
+      : {}),
+    ...(config.connection ? { connection: { ...config.connection } } : {}),
+    ...(config.credentialKey ? { credentialKey: config.credentialKey } : {}),
+    ...(config.credentialRef ? { credentialRef: config.credentialRef } : {}),
+  };
 }
 
 /**
@@ -347,10 +473,15 @@ export function mastraMemoryDescriptorOf(
   if (config.semanticRecall !== undefined) {
     descriptor.semanticRecall = config.semanticRecall;
   }
-  if (config.workingMemoryTemplate !== undefined) {
+  if (
+    config.workingMemoryTemplate !== undefined ||
+    config.workingMemoryEnabled !== undefined
+  ) {
     descriptor.workingMemory = {
-      enabled: true,
-      template: config.workingMemoryTemplate,
+      enabled: config.workingMemoryEnabled ?? true,
+      ...(config.workingMemoryTemplate
+        ? { template: config.workingMemoryTemplate }
+        : {}),
     };
   }
   if (config.generateTitle !== undefined) {
@@ -394,6 +525,8 @@ export function mastraMemoryOptionsOf(
       enabled: true,
       template: config.workingMemoryTemplate,
     };
+  } else if (config.workingMemoryEnabled !== undefined) {
+    options["workingMemory"] = { enabled: config.workingMemoryEnabled };
   }
   return Object.keys(options).length > 0 ? options : undefined;
 }
@@ -626,6 +759,19 @@ export interface MastraMemoryResolveOptions {
    * store does not generate embeddings itself; forwarded to mastra verbatim.
    */
   embedder?: MastraMemoryEmbedder;
+  /**
+   * Service used to resolve a persisted {@link MastraMemoryConfig.memoryConfigId}
+   * reference. Defaults to the module default service, which a host configures
+   * with persistence before running documents that reference stored configs.
+   */
+  memoryService?: MastraMemoryService;
+  /** Scope used when loading a persisted memory-configuration row. */
+  memoryScope?: GraphMemoryScope;
+  /**
+   * Internal: skip persisted-reference resolution. Set by the memory service
+   * after it has already merged the stored configuration into the inline one.
+   */
+  resolveMemoryReference?: boolean;
 }
 
 /** A resolved memory: the live mastra `Memory` plus its JSON-safe descriptor. */
@@ -664,17 +810,45 @@ export async function resolveMastraMemory(
   config: MastraMemoryConfig,
   options: MastraMemoryResolveOptions = {}
 ): Promise<ResolvedMastraMemory> {
-  const descriptor = mastraMemoryDescriptorOf(config);
-  const memoryOptions = mastraMemoryOptionsOf(config);
+  // A persisted reference is resolved first: the stored configuration is the
+  // base and the inline config overrides it. This keeps a document JSON-safe
+  // (it carries only the reference) while the live backend config is loaded at
+  // execution time. The service calls back with `resolveMemoryReference: false`
+  // after merging, so this never recurses.
+  let effective = config;
+  if (config.memoryConfigId && options.resolveMemoryReference !== false) {
+    const service = options.memoryService ?? defaultMastraMemoryService();
+    if (!service.hasPersistence) {
+      throw new GraphExecutionError(
+        `Memory configuration '${config.memoryConfigId}' is a persisted reference but no memory persistence is configured; bind a GraphMemoryService`,
+        GRAPH_MASTRA_MEMORY_UNAVAILABLE,
+        { memoryConfigId: config.memoryConfigId }
+      );
+    }
+    const stored = await service.getMemoryConfig(
+      config.memoryConfigId,
+      options.memoryScope
+    );
+    const inline = graphMemoryConfigFromMastraMemory(config);
+    // A defaulted provider is not an authored override.
+    if (config.providerDefaulted) delete inline.provider;
+    const merged = mergeGraphMemoryConfig(stored, inline);
+    effective = {
+      ...mastraMemoryConfigFromGraphMemory(merged),
+      memoryConfigId: undefined,
+    };
+  }
+  const descriptor = mastraMemoryDescriptorOf(effective);
+  const memoryOptions = mastraMemoryOptionsOf(effective);
   // The advanced passthrough (`memoryOptions`) can also enable semantic recall;
   // the merged options honor the named field's override, so this is the
   // effective value mastra constructs the memory with.
   if (memoryOptions?.["semanticRecall"] === true) {
     if (options.vector === undefined) {
       throw new GraphExecutionError(
-        `The '${config.provider}' memory provider enables semantic recall but no vector store is available; supply a mastra vector store through the host memory seam`,
+        `The '${effective.provider}' memory provider enables semantic recall but no vector store is available; supply a mastra vector store through the host memory seam`,
         GRAPH_MASTRA_MEMORY_VECTOR_REQUIRED,
-        { provider: config.provider, id: descriptor.id }
+        { provider: effective.provider, id: descriptor.id }
       );
     }
     const isSelfEmbedding = (
@@ -682,15 +856,15 @@ export async function resolveMastraMemory(
     ).isSelfEmbedding;
     if (options.embedder === undefined && isSelfEmbedding !== true) {
       throw new GraphExecutionError(
-        `The '${config.provider}' memory provider enables semantic recall but its vector store does not generate embeddings and no embedder is available; supply a mastra embedding model through the host memory seam`,
+        `The '${effective.provider}' memory provider enables semantic recall but its vector store does not generate embeddings and no embedder is available; supply a mastra embedding model through the host memory seam`,
         GRAPH_MASTRA_MEMORY_EMBEDDER_REQUIRED,
-        { provider: config.provider, id: descriptor.id }
+        { provider: effective.provider, id: descriptor.id }
       );
     }
   }
   const storage =
     options.storage ??
-    (await resolveMastraMemoryStorage(config, descriptor.id, {
+    (await resolveMastraMemoryStorage(effective, descriptor.id, {
       ...(options.storageBindings
         ? { storageBindings: options.storageBindings }
         : {}),
@@ -702,6 +876,197 @@ export async function resolveMastraMemory(
     ...(memoryOptions ? { options: memoryOptions } : {}),
   });
   return { memory, descriptor };
+}
+
+/**
+ * Minimal structural view of a node wired onto an agent memory zone: the id,
+ * kind, and authored (JSON-safe) parameters.
+ */
+export interface MastraMemoryWiring {
+  nodeId: string;
+  kind: string;
+  parameters: Record<string, unknown>;
+}
+
+/** Options accepted by {@link MastraMemoryService}. */
+export interface MastraMemoryServiceOptions extends GraphMemoryServiceOptions {
+  /** Pre-built persistence service; takes precedence over repository/adapter. */
+  memories?: GraphMemoryService;
+}
+
+/**
+ * Decaf facade over mastra memory: persists first-class `GraphMemoryConfig`
+ * rows through {@link GraphMemoryService} and resolves a wired node (inline
+ * config or a persisted `memoryConfigId` reference) into a live mastra
+ * `Memory`. Persistence and live resolution stay separate: no live mastra
+ * instance is ever stored.
+ */
+export class MastraMemoryService {
+  private readonly memories: GraphMemoryService;
+
+  constructor(options: MastraMemoryServiceOptions = {}) {
+    this.memories = options.memories ?? new GraphMemoryService(options);
+  }
+
+  /** The persistence service backing CRUD (may be unconfigured). */
+  get persistence(): GraphMemoryService {
+    return this.memories;
+  }
+
+  /** Whether CRUD operations have a persistence backend configured. */
+  get hasPersistence(): boolean {
+    return this.memories.hasPersistence;
+  }
+
+  /**
+   * Persists a new memory configuration.
+   *
+   * @param input - The authored memory configuration.
+   * @param scope - Optional owner/namespace scope.
+   * @returns The persisted memory row.
+   */
+  createMemory(
+    input: GraphMemoryConfig,
+    scope?: GraphMemoryScope
+  ): Promise<GraphMemoryModel> {
+    return this.memories.createMemory(input, scope);
+  }
+
+  /**
+   * Loads a memory row by id.
+   *
+   * @param id - The memory id.
+   * @param scope - Optional owner/namespace scope.
+   * @returns The persisted memory row.
+   */
+  getMemory(id: string, scope?: GraphMemoryScope): Promise<GraphMemoryModel> {
+    return this.memories.getMemory(id, scope);
+  }
+
+  /**
+   * Loads a memory configuration by id.
+   *
+   * @param id - The memory id.
+   * @param scope - Optional owner/namespace scope.
+   * @returns The authored memory configuration.
+   */
+  getMemoryConfig(
+    id: string,
+    scope?: GraphMemoryScope
+  ): Promise<GraphMemoryConfig> {
+    return this.memories.getMemoryConfig(id, scope);
+  }
+
+  /**
+   * Lists memory rows in scope.
+   *
+   * @param scope - Optional owner/namespace scope.
+   * @returns The matching memory rows.
+   */
+  listMemories(scope?: GraphMemoryScope): Promise<GraphMemoryModel[]> {
+    return this.memories.listMemories(scope);
+  }
+
+  /**
+   * Applies a partial update to a memory row.
+   *
+   * @param id - The memory id.
+   * @param patch - Fields to update.
+   * @param scope - Optional owner/namespace scope.
+   * @returns The updated memory row.
+   */
+  updateMemory(
+    id: string,
+    patch: Partial<GraphMemoryConfig>,
+    scope?: GraphMemoryScope
+  ): Promise<GraphMemoryModel> {
+    return this.memories.updateMemory(id, patch, scope);
+  }
+
+  /**
+   * Deletes a memory row.
+   *
+   * @param id - The memory id.
+   * @param scope - Optional owner/namespace scope.
+   */
+  deleteMemory(id: string, scope?: GraphMemoryScope): Promise<void> {
+    return this.memories.deleteMemory(id, scope);
+  }
+
+  /**
+   * Resolves the effective memory config for a wiring: the inline config,
+   * with a referenced persisted row loaded as its base when `memoryConfigId`
+   * is set. Inline fields override the stored ones.
+   */
+  async resolveMemoryConfig(
+    wiring: MastraMemoryWiring,
+    scope?: GraphMemoryScope
+  ): Promise<MastraMemoryConfig> {
+    const parameters = wiring.parameters ?? {};
+    const inline = graphMemoryConfigFromParameters(parameters, wiring.nodeId);
+    let resolved = inline;
+    if (inline.memoryConfigId) {
+      if (!this.hasPersistence) {
+        throw new GraphExecutionError(
+          `Memory configuration '${inline.memoryConfigId}' is a persisted reference but no memory persistence is configured; bind a GraphMemoryService`,
+          GRAPH_MASTRA_MEMORY_UNAVAILABLE,
+          { memoryConfigId: inline.memoryConfigId }
+        );
+      }
+      const stored = await this.memories.getMemoryConfig(
+        inline.memoryConfigId,
+        scope
+      );
+      resolved = mergeGraphMemoryConfig(stored, inline);
+    }
+    return mastraMemoryConfigFromGraphMemory(resolved);
+  }
+
+  /** Resolves a wiring into a live mastra memory plus its descriptor. */
+  async resolveMemory(
+    wiring: MastraMemoryWiring,
+    scope?: GraphMemoryScope,
+    options: Omit<MastraMemoryResolveOptions, "resolveMemoryReference"> = {}
+  ): Promise<ResolvedMastraMemory> {
+    const config = await this.resolveMemoryConfig(wiring, scope);
+    return resolveMastraMemory(config, {
+      ...options,
+      resolveMemoryReference: false,
+    });
+  }
+}
+
+let defaultMemoryService: MastraMemoryService | undefined;
+
+/** Returns the lazily-created default memory service (no persistence). */
+export function defaultMastraMemoryService(): MastraMemoryService {
+  defaultMemoryService ??= new MastraMemoryService();
+  return defaultMemoryService;
+}
+
+/**
+ * Replaces the module default memory service. A host configures this with a
+ * persistence-backed service before running documents that reference stored
+ * memory configs; tests use it to bind a RAM-backed service.
+ */
+export function setDefaultMastraMemoryService(
+  service: MastraMemoryService | undefined
+): void {
+  defaultMemoryService = service;
+}
+
+/** Clears the module default memory service (used by test teardown). */
+export function resetDefaultMastraMemoryService(): void {
+  defaultMemoryService = undefined;
+}
+
+/** The default resolver: resolves a wiring through the default service. */
+export async function defaultMastraMemoryResolver(
+  wiring: MastraMemoryWiring,
+  scope?: GraphMemoryScope,
+  options: Omit<MastraMemoryResolveOptions, "resolveMemoryReference"> = {}
+): Promise<ResolvedMastraMemory> {
+  return defaultMastraMemoryService().resolveMemory(wiring, scope, options);
 }
 
 /**
@@ -817,7 +1182,9 @@ export function connectedMastraMemoryWiringOf(
     if (source.scope !== "node") continue;
     const sourceNode = byId.get(source.nodeId);
     if (!sourceNode) continue;
-    if (sourceNode.kind !== "core.agent.memory") continue;
+    const isProvider = sourceNode.kind === "core.agent.memory";
+    const isSelector = sourceNode.kind === "core.agent.memorySelector";
+    if (!isProvider && !isSelector) continue;
     const config = mastraMemoryConfigOf(sourceNode);
     if (!config) {
       throw new GraphExecutionError(
@@ -826,6 +1193,10 @@ export function connectedMastraMemoryWiringOf(
         { nodeId: sourceNode.id, provider: String(sourceNode.parameters?.["provider"]) }
       );
     }
+    // A selector only contributes a static memory binding when it names a
+    // persisted config; a decision-driven selector has no compile-time memory
+    // to resolve, so it is left to its own step (legacy behaviour).
+    if (isSelector && !config.memoryConfigId) continue;
     const embedding = connectedMastraMemoryEmbeddingOf(
       document,
       sourceNode,

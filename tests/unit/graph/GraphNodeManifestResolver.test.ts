@@ -369,7 +369,9 @@ describe("Conformance: core.flow.switch declarative dynamic-port rules vs the ba
     ).toBe(false);
     // no function/constructor leakage through either resolution route
     expect(withDefault).not.toHaveProperty("methods");
-    expect(withDefault.metadata).toBeUndefined();
+    // 06-findings F8/§2.4: the switch is a structural-config kind, so the
+    // resolved manifest carries its structuralConfig metadata hint.
+    expect(withDefault.metadata).toEqual({ structuralConfig: true });
     expect(withDefault.dynamicPorts).toEqual(
       SWITCH_GRAPH_NODE_MANIFEST.dynamicPorts
     );

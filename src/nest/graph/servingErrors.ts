@@ -11,11 +11,74 @@
  */
 import { Logging } from "@decaf-ts/logging";
 
+import { GraphExecutionError } from "../../engine/errors/GraphExecutionError";
+import { graphErrorSpec } from "../../engine/errors/GraphErrorRegistry";
+
+/** Generic fallback code whose message is never a stable client contract. */
+const GRAPH_GENERIC_FALLBACK_CODE = "GRAPH_EXECUTION_ERROR";
+
 /**
  * Constant generic `500` body served for any unmapped graph serving failure.
  * Deliberately static: no dynamic content, no `e.message`, no `String(e)`.
  */
 export const GRAPH_SERVING_INTERNAL_ERROR_MESSAGE = "Internal server error";
+
+/** Minimal shape of a typed graph error at the HTTP boundary. */
+export interface GraphServingTypedError {
+  /** Unchanged `GRAPH_*` code. */
+  graphCode: string;
+  /** Decaf HTTP status carried on the error (400–599). */
+  code?: number;
+  /** Human-readable message. */
+  message: string;
+}
+
+/**
+ * Narrows a thrown value to a **registered, non-control-signal, non-fallback**
+ * typed graph error. `GraphExecutionError`'s `Symbol.hasInstance` matches any
+ * value carrying a string `graphCode`, so the registry is consulted as well:
+ * an unregistered code, a documented control-flow signal (`GRAPH_BREAK_SIGNAL`)
+ * or the generic `GRAPH_EXECUTION_ERROR` fallback must take the constant
+ * generic `500` path instead of serving its raw message (SAA-116 / SAA-2607).
+ */
+export function isGraphServingError(
+  e: unknown
+): e is Error & GraphServingTypedError {
+  if (!(e instanceof GraphExecutionError)) return false;
+  const graphCode = (e as { graphCode?: unknown }).graphCode;
+  if (typeof graphCode !== "string" || graphCode === GRAPH_GENERIC_FALLBACK_CODE) {
+    return false;
+  }
+  const spec = graphErrorSpec(graphCode);
+  return spec !== undefined && spec.controlSignal !== true;
+}
+
+/**
+ * Returns the HTTP status registered for a typed graph error, or `undefined`
+ * when the value is not a graph error. Unknown/non-numeric statuses fall back to
+ * `500` so a malformed class can never answer with a non-HTTP code.
+ */
+export function graphErrorHttpStatus(e: unknown): number | undefined {
+  if (!isGraphServingError(e)) return undefined;
+  const status = (e as { code?: unknown }).code;
+  return typeof status === "number" && status >= 400 && status <= 599
+    ? status
+    : 500;
+}
+
+/**
+ * Safe HTTP body for a typed graph error: the unchanged `graphCode` and the
+ * error message. Raw `details` are deliberately **not** serialised (they may
+ * carry provider internals; the SAA-116 non-leakage contract pins this).
+ */
+export function graphErrorHttpBody(
+  e: unknown
+): { message: string; code?: string } {
+  if (isGraphServingError(e)) {
+    return { message: e.message, code: e.graphCode };
+  }
+  return { message: GRAPH_SERVING_INTERNAL_ERROR_MESSAGE };
+}
 
 /** Logger context for the run lifecycle controller's server-side error log. */
 export type GraphServingErrorLoggerContext =

@@ -17,7 +17,6 @@
 import { model, required } from "@decaf-ts/decorator-validation";
 import { uielement } from "@decaf-ts/ui-decorators";
 import { Adapter } from "@decaf-ts/core";
-import { RedisAdapter } from "@decaf-ts/integrations/redis";
 import { input, node, output } from "../../../shared/graph";
 import { GraphNode } from "../../base";
 import type {
@@ -134,6 +133,11 @@ export class RedisTriggerNode extends GraphNode<
     const alias = `as-graph-redis-trigger-${Date.now()}-${Math.random()
       .toString(36)
       .slice(2)}`;
+    // Loaded lazily so importing the node classes (and the manifests/fixture
+    // registries that enumerate them) never triggers
+    // `@decaf-ts/integrations/redis`'s module-load `Adapter.setCurrent("redis")`
+    // side effect. Only an executing Redis trigger loads the adapter.
+    const { RedisAdapter } = await import("@decaf-ts/integrations/redis");
     const adapter = new RedisAdapter(
       {
         host: asNonEmptyString(this.host) ?? "localhost",

@@ -31,6 +31,7 @@ import {
 } from "./manifest-compile";
 import { BreakFlowNode } from "./flow/break/node";
 import { ErrorBoundaryFlowNode } from "./flow/error-boundary/node";
+import { StopAndErrorFlowNode } from "./flow/stop-and-error/node";
 import { HumanApprovalFlowNode } from "./flow/human-approval/node";
 import { IfFlowNode } from "./flow/if/node";
 import { SwitchFlowNode } from "./flow/switch/node";
@@ -62,6 +63,7 @@ import { DelayFlowNode } from "./utility/delay/node";
 import { LogFlowNode } from "./utility/log/node";
 import { MapNode } from "./utility/map/node";
 import { UtilityLogNode } from "./utility/utility-log/node";
+import { UtilityDebugNode } from "./utility/debug/node";
 import { ChatTriggerNode } from "./triggers/chat/node";
 import { EventTriggerNode } from "./triggers/event/node";
 import { FormTriggerNode } from "./triggers/form/node";
@@ -74,6 +76,10 @@ import { RabbitMqTriggerNode } from "./triggers/rabbitmq/node";
 import { RedisTriggerNode } from "./triggers/redis/node";
 import { SseTriggerNode } from "./triggers/sse/node";
 import { PostgresTriggerNode } from "./triggers/postgres/node";
+import { ImapTriggerNode } from "./triggers/imap/node";
+import { RssTriggerNode } from "./triggers/rss/node";
+import { ICalTriggerNode } from "./triggers/ical/node";
+import { FileTriggerNode } from "./triggers/file/node";
 import { PostgresNode } from "./storage/database/postgres/node";
 import { MySqlNode } from "./storage/database/mysql/node";
 import { MicrosoftSqlNode } from "./storage/database/mssql/node";
@@ -112,8 +118,12 @@ import { XmlNode } from "./io/xml/node";
 import { ReadBinaryFileNode } from "./io/read-binary-file/node";
 import { ReadBinaryFilesNode } from "./io/read-binary-files/node";
 import { WriteBinaryFileNode } from "./io/write-binary-file/node";
+import { CompressionNode } from "./io/compression/node";
 import { GithubNode } from "./devops/github/node";
 import { GitlabNode } from "./devops/gitlab/node";
+import { TotpNode } from "./devops/totp/node";
+import { SshNode } from "./devops/ssh/node";
+import { GitNode } from "./devops/git/node";
 
 /**
  * Builds a single {@link GraphPortManifest} from its id, label, direction,
@@ -185,6 +195,10 @@ function withCredential(
     label,
     required: false,
     credentialType,
+    // 06-findings F9/§2.2: credential references are deliberately parameter-only
+    // and must never be wireable from upstream data. The flag lets the UI and
+    // remote consumers state that intent instead of treating it as a missing port.
+    metadata: { notAPort: true, secret: true },
   };
   return {
     ...manifest,
@@ -198,9 +212,50 @@ function withCredential(
   };
 }
 
+// 06-findings F8/§2.4: structural kinds expose their options as parameters only.
+// The catalogue hint makes the missing data ports read as intentional rather
+// than an omission, for remote consumers that have no other context.
+function withStructuralConfig(
+  manifest: GraphNodeManifest
+): GraphNodeManifest {
+  return {
+    ...manifest,
+    metadata: { ...(manifest.metadata ?? {}), structuralConfig: true },
+  };
+}
+
+// 06-findings F7/§2.5: a bare `value` port label is the lowercase property key
+// and leaks into the palette. Rewrite it to the node's own locale key derived
+// from its display-name key so the catalogue publishes a human label without
+// editing every node class. Ports that already carry a locale key are untouched.
+function withLocalizedValuePorts(
+  manifest: GraphNodeManifest
+): GraphNodeManifest {
+  const nameKey = manifest.display?.name;
+  const base =
+    typeof nameKey === "string" && nameKey.endsWith(".name")
+      ? nameKey.slice(0, -".name".length)
+      : undefined;
+  if (!base) return manifest;
+  const localize = (
+    ports: GraphPortManifest[],
+    direction: "input" | "output"
+  ): GraphPortManifest[] =>
+    ports.map((port) =>
+      port.id === "value" && port.label === "value"
+        ? { ...port, label: `${base}.ports.${direction}.value.label` }
+        : port
+    );
+  return {
+    ...manifest,
+    inputs: localize(manifest.inputs, "input"),
+    outputs: localize(manifest.outputs, "output"),
+  };
+}
+
 /** Structural overlay for the `core.flow.switch` node: case/default dynamic output ports. */
 function switchManifest(base: GraphNodeManifest): GraphNodeManifest {
-  return {
+  return withStructuralConfig({
     ...base,
     outputs: [],
     parameters: [
@@ -257,7 +312,7 @@ function switchManifest(base: GraphNodeManifest): GraphNodeManifest {
         },
       },
     ],
-  };
+  });
 }
 
 /** Structural overlay for the `core.flow.if` node: opt-in `else` output port. */
@@ -329,6 +384,75 @@ const FOREACH_MANIFEST: GraphNodeManifest = {
     { type: "string", id: "resultPort", label: "graph.node.loop.foreach.fields.resultPort.label" },
     { type: "string", id: "statePort", label: "graph.node.loop.foreach.fields.statePort.label" },
     { type: "number", id: "slice", label: "graph.node.loop.foreach.fields.slice.label", integer: true, min: 1 },
+  ],
+};
+
+/** Manifest for the `core.loop.batches` node: splits the input into fixed-size batches and runs the body once per batch, then emits the terminal `done` branch. */
+const BATCHES_MANIFEST: GraphNodeManifest = {
+  kind: "core.loop.batches",
+  capabilities: ["loop"],
+  display: {
+    name: "graph.node.loop.batches.name",
+    description: "graph.node.loop.batches.description",
+    category: "Loop",
+    color: "#eab308",
+    icon: { type: "catalogue", name: "ti-layers-intersect" },
+    width: 120,
+    height: 140,
+    labels: ["loop", "iteration", "batches", "split"],
+  },
+  inputs: [
+    port("items", "graph.node.loop.batches.ports.input.items.label", "input", {
+      required: true,
+      schema: { type: "array", items: { type: "any" } },
+    }),
+    port(
+      "batchSize",
+      "graph.node.loop.batches.ports.input.batchSize.label",
+      "input",
+      {
+        configurable: true,
+        schema: { type: "number", integer: true, min: 1 },
+      }
+    ),
+    port("state", "graph.node.loop.batches.ports.input.state.label", "input", {
+      schema: { type: "any" },
+    }),
+  ],
+  outputs: [
+    // The terminal continuation branch: emitted once every batch has run.
+    port("done", "graph.node.loop.batches.ports.output.done.label", "output", {
+      schema: { type: "object", properties: {} },
+    }),
+    port("results", "graph.node.loop.batches.ports.output.results.label", "output", {
+      schema: { type: "array", items: { type: "any" } },
+    }),
+    port("completed", "graph.node.loop.batches.ports.output.completed.label", "output", {
+      schema: { type: "array", items: { type: "any" } },
+    }),
+    port("iterations", "graph.node.loop.batches.ports.output.iterations.label", "output", {
+      schema: { type: "number", integer: true, min: 0 },
+    }),
+    port("broken", "graph.node.loop.batches.ports.output.broken.label", "output", {
+      schema: { type: "boolean" },
+    }),
+    port("state", "graph.node.loop.batches.ports.output.state.label", "output", {
+      schema: { type: "any" },
+    }),
+    // Body-entry port: the current batch, visible to the loop body only.
+    port("batch", "graph.node.loop.batches.ports.output.batch.label", "output", {
+      schema: { type: "array", items: { type: "any" } },
+      metadata: { loopBody: "entry" },
+    }),
+  ],
+  connections: [loopBodyExitPort("batches")],
+  parameters: [
+    { type: "number", id: "maxIterations", label: "graph.node.loop.batches.fields.maxIterations.label", integer: true, min: 1 },
+    { type: "object", id: "condition", label: "graph.node.loop.batches.fields.condition.label" },
+    { type: "string", id: "itemPort", label: "graph.node.loop.batches.fields.itemPort.label" },
+    { type: "string", id: "resultPort", label: "graph.node.loop.batches.fields.resultPort.label" },
+    { type: "string", id: "statePort", label: "graph.node.loop.batches.fields.statePort.label" },
+    { type: "number", id: "batchSize", label: "graph.node.loop.batches.fields.batchSize.label", integer: true, min: 1 },
   ],
 };
 
@@ -405,7 +529,7 @@ const UNTIL_MANIFEST: GraphNodeManifest = {
 };
 
 /** All built-in node manifests, in catalogue display order (derived at runtime from `@node` metadata). */
-export const GRAPH_BUILT_IN_NODE_MANIFESTS: GraphNodeManifest[] = [
+const builtInNodeManifests: GraphNodeManifest[] = [
   compile(GraphInputValueNode),
   compile(GraphOutputValueNode),
   compile(DateTimeNode),
@@ -457,7 +581,7 @@ export const GRAPH_BUILT_IN_NODE_MANIFESTS: GraphNodeManifest[] = [
     "graph.node.storage.common.fields.credentialRef.label"
   ),
   withCredential(
-    compile(AwsS3StorageNode),
+    compileWithManifestMetadata(AwsS3StorageNode, { aliasOf: "core.storage.s3" }),
     "s3",
     "graph.node.storage.common.fields.credentialRef.label"
   ),
@@ -500,6 +624,26 @@ export const GRAPH_BUILT_IN_NODE_MANIFESTS: GraphNodeManifest[] = [
   withCredential(
     compile(GitlabNode),
     "gitlab",
+    "graph.node.devops.common.fields.credentialRef.label"
+  ),
+  withCredential(
+    compile(TotpNode),
+    "totp",
+    "graph.node.devops.common.fields.credentialRef.label"
+  ),
+  withCredential(
+    compileWithManifestMetadata(SshNode, {
+      danger: true,
+      requiresOptIn: true,
+      dangerReason:
+        "Executes arbitrary commands on a remote host with the provided SSH credentials; expose only behind an explicit operator opt-in.",
+    }),
+    "ssh",
+    "graph.node.devops.common.fields.credentialRef.label"
+  ),
+  withCredential(
+    compile(GitNode),
+    "git",
     "graph.node.devops.common.fields.credentialRef.label"
   ),
   withCredential(
@@ -596,10 +740,11 @@ export const GRAPH_BUILT_IN_NODE_MANIFESTS: GraphNodeManifest[] = [
   compile(ReadBinaryFileNode),
   compile(ReadBinaryFilesNode),
   compile(WriteBinaryFileNode),
+  compile(CompressionNode),
   compile(RespondToWebhookNode),
   compile(ExecuteSubWorkflowNode),
   compile(ExecuteWorkflowTriggerNode),
-  compile(ErrorTriggerNode),
+  withStructuralConfig(compile(ErrorTriggerNode)),
   compile(WorkflowTriggerNode),
   withCredential(
     compile(RabbitMqTriggerNode),
@@ -621,11 +766,19 @@ export const GRAPH_BUILT_IN_NODE_MANIFESTS: GraphNodeManifest[] = [
     "postgres",
     "graph.node.storage.common.fields.credentialRef.label"
   ),
+  withCredential(
+    compile(ImapTriggerNode),
+    "imap",
+    "graph.node.comms.common.fields.credentialRef.label"
+  ),
+  compile(RssTriggerNode),
+  compile(ICalTriggerNode),
+  compile(FileTriggerNode),
   compile(ManualTriggerNode),
-  compile(WebhookTriggerNode),
-  compile(ScheduleTriggerNode),
+  withStructuralConfig(compile(WebhookTriggerNode)),
+  withStructuralConfig(compile(ScheduleTriggerNode)),
   compile(EventTriggerNode),
-  compile(FormTriggerNode),
+  withStructuralConfig(compile(FormTriggerNode)),
   compile(ChatTriggerNode),
   ifManifest(compile(IfFlowNode)),
   switchManifest(compile(SwitchFlowNode)),
@@ -634,13 +787,24 @@ export const GRAPH_BUILT_IN_NODE_MANIFESTS: GraphNodeManifest[] = [
   compile(ErrorBoundaryFlowNode),
   compile(HumanApprovalFlowNode),
   compile(CodeNode),
-  compile(LogFlowNode),
-  compile(UtilityLogNode),
+  // 06-findings §2.3/§4.5: keep both log kinds but differentiate them in the
+  // catalogue. `core.flow.log` is the inline flow log; `core.utility.log` is the
+  // general-purpose utility log. Their execution surface is shared, so the
+  // distinction is carried by display copy and this machine-readable role hint.
+  compileWithManifestMetadata(LogFlowNode, { logRole: "flow" }),
+  compileWithManifestMetadata(UtilityLogNode, { logRole: "utility" }),
+  compileWithManifestMetadata(UtilityDebugNode, { debugRole: "structured", optIn: true }),
   compile(BreakFlowNode),
-  FOREACH_MANIFEST,
-  WHILE_MANIFEST,
-  UNTIL_MANIFEST,
+  compile(StopAndErrorFlowNode),
+  withStructuralConfig(FOREACH_MANIFEST),
+  withStructuralConfig(BATCHES_MANIFEST),
+  withStructuralConfig(WHILE_MANIFEST),
+  withStructuralConfig(UNTIL_MANIFEST),
 ];
+
+/** Published built-in manifests: the compiled catalogue normalized for the UI (localized `value` port labels). */
+export const GRAPH_BUILT_IN_NODE_MANIFESTS: GraphNodeManifest[] =
+  builtInNodeManifests.map(withLocalizedValuePorts);
 
 /** Built-in manifests indexed by node `kind` — the source for built-in catalogue registrations. */
 export const GRAPH_BUILT_IN_NODE_MANIFESTS_BY_KIND: Record<

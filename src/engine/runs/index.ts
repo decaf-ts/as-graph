@@ -9,3 +9,4 @@ export * from "./InMemoryGraphRunStore";
 export * from "./GraphRunEventPublisher";
 export * from "./GraphRunExecutor";
 export * from "./GraphRunService";
+export * from "./GraphTestStep";

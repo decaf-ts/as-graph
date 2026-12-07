@@ -44,17 +44,70 @@ import { validateGraphWorkflowDocumentAtBoundary } from "../validation/GraphWork
 import { GraphWorkflowDocumentRejectedError } from "../errors/GraphWorkflowErrors";
 import { GraphEnvironment } from "./GraphEnvironment";
 
+/** Options controlling how strictly {@link graphWorkflowOwnerOf} treats the principal. */
+export interface GraphWorkflowOwnerOptions {
+  /**
+   * When `true`, only a positively verified principal satisfies the lookup
+   * (`verified === true`). The graph HTTP controllers set this so a decode-only
+   * or otherwise unverified request context can never resolve an owner. Internal
+   * in-process callers omit it and keep their trusted/anonymous semantics.
+   */
+  requireVerified?: boolean;
+}
+
+/**
+ * Reads the `verified` marker bound by the for-nest/for-http auth middleware.
+ *
+ * The middleware records an explicit boolean on every request context it touches
+ * (`true` after the handler's verifying path succeeds, `false` when verification
+ * fails). `undefined` means the context was never produced by that path (a
+ * trusted in-process context), which is treated as not-unverified.
+ */
+export function graphPrincipalVerified(
+  ctx: Context | undefined
+): boolean | undefined {
+  if (!ctx) return undefined;
+  let verified: unknown;
+  try {
+    verified = (ctx as unknown as { cache?: Record<string, unknown> }).cache?.[
+      "verified"
+    ];
+  } catch {
+    verified = undefined;
+  }
+  if (verified === undefined || verified === null) {
+    try {
+      verified = (ctx as unknown as { get(key: string): unknown }).get(
+        "verified"
+      );
+    } catch {
+      verified = undefined;
+    }
+  }
+  return verified === true ? true : verified === false ? false : undefined;
+}
+
 /**
  * Resolves the authenticated user identifier from a request context
  * (DECAF-36 Req-B5: the auth handler accumulates `{ user, roles, organization }`
  * onto the context). Returns `undefined` for anonymous/system callers, which
  * the explicit DECAF-48 §4.15 standalone tolerance
  * (`allowAnonymousAccess`) may admit on owned resources (SAA-595 F3).
+ *
+ * A context explicitly marked `verified: false` (a request whose credential
+ * failed signature verification) is never an owner, and `requireVerified`
+ * additionally rejects contexts that carry no positive verification marker.
+ * This makes the graph HTTP gate depend on verified identity rather than on a
+ * decode-only parse (SAA-2971 F-1).
  */
 export function graphWorkflowOwnerOf(
-  ctx: Context | undefined
+  ctx: Context | undefined,
+  options: GraphWorkflowOwnerOptions = {}
 ): string | undefined {
   if (!ctx) return undefined;
+  const verified = graphPrincipalVerified(ctx);
+  if (verified === false) return undefined;
+  if (options.requireVerified === true && verified !== true) return undefined;
   let user: unknown;
   try {
     user = (ctx as unknown as { cache?: Record<string, unknown> }).cache?.[

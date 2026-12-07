@@ -289,21 +289,48 @@ export class DagsterGraphEventBridge {
     }
 
     const status = this.nodeStatus(event.type);
-    const outputs = this.extractOutputs(event);
-    if (outputs) {
-      this.workflowOutputs[nodeId] = outputs;
+    const parsedTime = event.timestamp ? new Date(event.timestamp) : undefined;
+    const eventTime =
+      parsedTime && !Number.isNaN(parsedTime.getTime()) ? parsedTime : new Date();
+    const rawInputs = (event.payload ?? {})["inputs"];
+    const incomingInputs =
+      rawInputs && typeof rawInputs === "object" && !Array.isArray(rawInputs)
+        ? (rawInputs as Record<string, unknown>)
+        : undefined;
+    const incomingOutputs = this.extractOutputs(event);
+    if (incomingOutputs) {
+      this.workflowOutputs[nodeId] = incomingOutputs;
     }
+
+    // Merge each step event into the node's existing record instead of replacing
+    // it. Under Dagster's `STEP_START -> STEP_OUTPUT -> STEP_SUCCESS` ordering the
+    // trailing `STEP_SUCCESS` carries no output payload, so a blind replace would
+    // drop the outputs captured from `STEP_OUTPUT`. Later events only advance the
+    // lifecycle fields (`status`/`finishedAt`/`error`) and preserve captured I/O.
+    const existing = this.nodeResults.get(nodeId);
+    const terminal =
+      status === GraphExecutionStatus.SUCCEEDED ||
+      status === GraphExecutionStatus.FAILED ||
+      status === GraphExecutionStatus.SKIPPED;
+    const inputs = incomingInputs ?? existing?.inputs ?? {};
+    const outputs = incomingOutputs ?? existing?.outputs;
+    const error =
+      status === GraphExecutionStatus.FAILED && event.message
+        ? this.toErrorPayload({ message: event.message })
+        : existing?.error;
     this.nodeResults.set(nodeId, {
       nodeId,
       status,
-      inputs: {},
-      ...(outputs ? { outputs } : {}),
-      startedAt: new Date(),
-      finishedAt: new Date(),
-      events: [],
-      ...(status === GraphExecutionStatus.FAILED && event.message
-        ? { error: this.toErrorPayload({ message: event.message }) }
-        : {}),
+      inputs,
+      ...(outputs !== undefined ? { outputs } : {}),
+      ...(error ? { error } : {}),
+      startedAt: existing?.startedAt ?? eventTime,
+      ...(terminal
+        ? { finishedAt: eventTime }
+        : existing?.finishedAt
+          ? { finishedAt: existing.finishedAt }
+          : {}),
+      events: existing?.events ?? [],
     });
 
     await this.options.sink.emit({
@@ -313,7 +340,7 @@ export class DagsterGraphEventBridge {
       nodeId,
       path: [nodeId],
       status,
-      ...(outputs ? { payload: { outputs } } : {}),
+      ...(incomingOutputs ? { payload: { outputs: incomingOutputs } } : {}),
       ...(status === GraphExecutionStatus.FAILED && event.message
         ? { error: this.toErrorPayload({ message: event.message }) }
         : {}),
@@ -370,6 +397,12 @@ export class DagsterGraphEventBridge {
     const raw = payload["outputs"];
     if (raw && typeof raw === "object" && !Array.isArray(raw)) {
       return raw as Record<string, unknown>;
+    }
+    // A payload that only carries input metadata is not an output snapshot;
+    // never record input metadata as a node's outputs.
+    const keys = Object.keys(payload);
+    if (raw === undefined && keys.length > 0 && keys.every((key) => key === "inputs")) {
+      return undefined;
     }
     return payload;
   }

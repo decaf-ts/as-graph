@@ -216,6 +216,17 @@ describe("GraphEngineCapabilityManifest (SAA-197 C20)", () => {
           },
           { feature: "workflowList", verdict: "SUPPORTED" },
           { feature: "workflowLookup", verdict: "NOT_SUPPORTED" },
+          // SAA-2596 P1-07: the nine local static feature rows appended after
+          // the three backend-derived rows, in the exact served order.
+          { feature: "workflowCreate", verdict: "SUPPORTED" },
+          { feature: "workflowUpdate", verdict: "SUPPORTED" },
+          { feature: "workflowDelete", verdict: "SUPPORTED" },
+          { feature: "workflowRun", verdict: "SUPPORTED" },
+          { feature: "workflowResume", verdict: "NOT_SUPPORTED" },
+          { feature: "pinning", verdict: "SUPPORTED" },
+          { feature: "testStep", verdict: "SUPPORTED" },
+          { feature: "credentialProviders", verdict: "EXTENSION_POINT" },
+          { feature: "runEventStream", verdict: "SUPPORTED" },
         ],
       });
     });

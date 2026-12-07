@@ -171,7 +171,7 @@ export type MastraPersistenceAdapterKind = "ram" | "fs" | "host";
  * - `MASTRA__PERSISTENCE__REPLAYS__ADAPTER` /
  *   `MASTRA__PERSISTENCE__CACHE__ADAPTER` /
  *   `MASTRA__PERSISTENCE__PINS__ADAPTER` /
- *   `MASTRA__PERSISTENCE__FS__ROOT`
+ *   `MASTRA__PERSISTENCE__FS_ROOT`
  */
 export const MastraEnvironment =
   LoggedEnvironment.accumulate<MastraEnvironmentOptions>({

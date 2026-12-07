@@ -22,6 +22,7 @@
  * output.
  */
 import { model, required, option } from "@decaf-ts/decorator-validation";
+import { egressFetchOnce, allowPrivateEgressFromEnvironment } from "@decaf-ts/integrations/web";
 import { uielement } from "@decaf-ts/ui-decorators";
 import { input, node, output } from "../../../shared/graph";
 import { GraphNode } from "../../base";
@@ -278,9 +279,8 @@ export class HttpRequestNode extends GraphNode<
     let current = initialUrl;
     let request = init;
     for (let hop = 0; hop <= GRAPH_HTTP_MAX_REDIRECTS; hop++) {
-      const response = await fetch(current, {
-        ...request,
-        redirect: "manual",
+      const { response } = await egressFetchOnce(current, request, {
+        allowPrivateHosts: allowPrivateEgressFromEnvironment(),
       });
       if (!this.isRedirectStatus(response.status)) {
         return { response, url: current };

@@ -22,5 +22,7 @@ export * from "./GraphNodeConverters";
 export * from "./GraphResolution";
 export * from "./GraphConditionValidation";
 export * from "./GraphExecutionStateMapper";
+export * from "./GraphTestStepContract";
+export * from "./GraphEngineCapabilityContract";
 export * from "./category-styles";
 export * from "./overrides";
