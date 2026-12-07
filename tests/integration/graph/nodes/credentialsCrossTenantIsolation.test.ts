@@ -24,7 +24,7 @@
  * `ModelSecretService.retrieve` open a principal-bound transaction through
  * `resolveTransactionLock`, so a fake repository that only exposes
  * `_adapter.logCtx` can no longer satisfy the seam. The services are now
- * driven through the real sibling `TypeORMAdapter` (exactly as
+ * driven through the real published `TypeORMAdapter` (exactly as
  * `credentialsPrincipalBinding.test.ts` does): a seed adapter writes the
  * fixture rows through the Phase A services, and the resolver runs on a
  * `NOSUPERUSER NOBYPASSRLS` application adapter whose contexts carry the decaf
@@ -35,7 +35,7 @@
  *
  * Isolation is enforced by DB-level RLS, never by a tenant check in the
  * resolver, `CredentialService`, or the secret services. The suite applies the
- * workspace copy of `integrations/sql/002_rls.sql` (via the sibling
+ * workspace copy of `integrations/sql/002_rls.sql` (via the published
  * `RlsBootstrapService`) and asserts that `credentials` and `secrets` have RLS
  * `ENABLE` + `FORCE` plus their four policies. It also asserts that the
  * application session role is a non-superuser `NOBYPASSRLS` role — otherwise
@@ -44,12 +44,11 @@
  * context principal: RLS would deny those reads if `app.principal_id` were
  * unbound.
  *
- * Trap: the installed `@decaf-ts/integrations@0.11.0` build has no
- * credentials/secrets RLS policies and no `sql/004_credentials.sql`. This suite
- * therefore loads the sibling workspace build at `integrations/lib/cjs`
- * explicitly; it never resolves the installed package. Rebuild the workspace
- * `integrations` package before running if its `lib/cjs` predates the Phase A
- * credentials/RLS work.
+ * The suite loads the published `@decaf-ts/integrations@1.4.0` and
+ * `@decaf-ts/for-typeorm@1.1.0` builds from this package's own node_modules
+ * (never a sibling checkout). Because the published integrations package does
+ * not ship SQL, the credentials migration and RLS schema fixture are vendored
+ * under `tests/fixtures/integrations/`.
  *
  * `FsSecretService` stores its secret bytes on the filesystem and has no DB
  * rows, so there is no RLS surface to assert on it. Cross-tenant filesystem
@@ -58,10 +57,9 @@
  * secret. The same-tenant filesystem control exercises the real
  * `FsSecretService`.
  *
- * The suite is an honest skip when the sibling `integrations` build or its RLS
- * fixture is unavailable (standalone as-graph checkout). It expects the
- * integrations Postgres harness (`decaf-postgres-integration`, port 55435) or
- * an explicit `DECAF_PG_URL`.
+ * The suite is an honest skip when the published integrations build or the
+ * vendored RLS fixtures are unavailable. It expects `DECAF_PG_URL`
+ * (`prepare-it-tests` writes as-graph's own `decaf-pg`, port 55436).
  */
 import { describe, it, expect, beforeAll, afterAll } from "@jest/globals";
 import { existsSync, readFileSync } from "node:fs";
@@ -79,27 +77,30 @@ import {
 jest.setTimeout(120_000);
 
 const AS_GRAPH_ROOT = resolve(__dirname, "../../../..");
-const SIBLING_ROOT = resolve(__dirname, "../../../../../integrations");
-const INTEGRATIONS_LIB = join(SIBLING_ROOT, "lib/cjs");
-const FOR_TYPEORM_ROOT = resolve(__dirname, "../../../../../for-typeorm");
+const INTEGRATIONS_ROOT = join(
+  AS_GRAPH_ROOT,
+  "node_modules/@decaf-ts/integrations"
+);
+const INTEGRATIONS_LIB = join(INTEGRATIONS_ROOT, "lib/cjs");
+const FOR_TYPEORM_ROOT = join(
+  AS_GRAPH_ROOT,
+  "node_modules/@decaf-ts/for-typeorm"
+);
 const FOR_TYPEORM_LIB = join(FOR_TYPEORM_ROOT, "lib/cjs");
 const RLS_TEMPLATE = join(INTEGRATIONS_LIB, "namespaces/rls/rls.template.cjs");
-const CREDENTIALS_MIGRATION = join(SIBLING_ROOT, "sql/004_credentials.sql");
-const RLS_FIXTURE = join(
-  SIBLING_ROOT,
-  "tests/integration/namespaces/fixtures/postgres-rls-schema.sql"
+const CREDENTIALS_MIGRATION = join(
+  AS_GRAPH_ROOT,
+  "tests/fixtures/integrations/004_credentials.sql"
 );
-
-if (resolve(SIBLING_ROOT).startsWith(join(AS_GRAPH_ROOT, "node_modules"))) {
-  throw new Error(
-    "SAA-1151 must load the workspace integrations build, not the installed @decaf-ts/integrations package"
-  );
-}
+const RLS_FIXTURE = join(
+  AS_GRAPH_ROOT,
+  "tests/fixtures/integrations/postgres-rls-schema.sql"
+);
 
 const RLS_TABLES = ["credentials", "secrets"] as const;
 const RLS_ACTIONS = ["select", "insert", "update", "delete"] as const;
 
-const MISSING_SIBLING = [
+const MISSING_PUBLISHED = [
   join(INTEGRATIONS_LIB, "namespaces/index.cjs"),
   join(INTEGRATIONS_LIB, "namespaces/models/index.cjs"),
   join(INTEGRATIONS_LIB, "namespaces/services/index.cjs"),
@@ -110,14 +111,14 @@ const MISSING_SIBLING = [
   RLS_TEMPLATE,
   CREDENTIALS_MIGRATION,
   join(
-    SIBLING_ROOT,
+    AS_GRAPH_ROOT,
     "node_modules/@decaf-ts/crypto/lib/cjs/integration/services/CryptoService.cjs"
   ),
   RLS_FIXTURE,
 ].filter((path) => !existsSync(path));
 
-const SKIP_REASON = MISSING_SIBLING.length
-  ? `sibling integrations build/fixture unavailable: ${MISSING_SIBLING.join(", ")}`
+const SKIP_REASON = MISSING_PUBLISHED.length
+  ? `published integrations build/fixture unavailable: ${MISSING_PUBLISHED.join(", ")}`
   : undefined;
 
 function liveIt(name: string, test: () => Promise<void>): void {
@@ -203,7 +204,7 @@ function quoteLiteral(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
-function siblingRequire(relative: string): any {
+function integrationsRequire(relative: string): any {
   return require(join(INTEGRATIONS_LIB, relative));
 }
 
@@ -259,8 +260,8 @@ function secretLeaked(value: unknown, markers: string[]): boolean {
  *
  * The Phase A services now open principal-bound transactions through
  * `resolveTransactionLock`, which requires a real `Repository`/`Adapter` with
- * a `transactionLock()`. The harness therefore drives the sibling
- * `@decaf-ts/for-typeorm` build (not the installed as-graph copy) against the
+ * a `transactionLock()`. The harness therefore drives the published
+ * `@decaf-ts/for-typeorm` build from this package's node_modules against the
  * throwaway database. Each adapter gets its own alias so the RLS application
  * adapter and the superuser leak-control adapter can coexist.
  * ---------------------------------------------------------------------- */
@@ -375,7 +376,7 @@ function alignStructuredColumnsWithFixture(): void {
 }
 
 function ensureSecretTimestampColumns(): void {
-  const { Secret } = siblingRequire("secrets/index.cjs");
+  const { Secret } = integrationsRequire("secrets/index.cjs");
   const { getMetadataArgsStorage } = require(
     join(FOR_TYPEORM_ROOT, "node_modules/typeorm")
   );
@@ -402,13 +403,13 @@ function ensureSecretTimestampColumns(): void {
 }
 
 function flavourModelsForTypeorm(): void {
-  // Load and initialize the sibling TypeORM adapter BEFORE the integrations
+  // Load and initialize the published TypeORM adapter BEFORE the integrations
   // models, so the models are decorated under the `type-orm` flavour from the
   // start. Re-flavouring an already default-flavoured `@pk` leaves the old
   // `pkOnCreate` handler registered without its handler arguments.
   const { TypeORMFlavour } = typeormRequire("index.cjs");
-  const models = siblingRequire("namespaces/models/index.cjs");
-  const { Secret, SecretPepper } = siblingRequire("secrets/index.cjs");
+  const models = integrationsRequire("namespaces/models/index.cjs");
+  const { Secret, SecretPepper } = integrationsRequire("secrets/index.cjs");
   const list = [
     "Tenant",
     "TenantProfile",
@@ -446,7 +447,7 @@ function flavourModelsForTypeorm(): void {
  * their own options, or every read silently binds nothing.
  */
 function namespaceRlsTypeORMOptions(options?: any): any {
-  return siblingRequire(
+  return integrationsRequire(
     "namespaces/rls/session-binding.cjs"
   ).namespaceRlsTypeORMOptions(options);
 }
@@ -536,7 +537,7 @@ async function insertRows(
  * services under each tenant's own RLS-bound context in `seedCredentials`.
  */
 async function seedNamespaceRows(executor: pg.Client): Promise<void> {
-  const { RLS_PERMISSION_KEYS } = siblingRequire("namespaces/index.cjs");
+  const { RLS_PERMISSION_KEYS } = integrationsRequire("namespaces/index.cjs");
 
   await insertRows(
     executor,
@@ -759,14 +760,14 @@ beforeAll(async () => {
   ensureSecretTimestampColumns();
   alignStructuredColumnsWithFixture();
 
-  const { RlsBootstrapService } = siblingRequire(
+  const { RlsBootstrapService } = integrationsRequire(
     "namespaces/rls/rls-bootstrap.service.cjs"
   );
-  const { CredentialService } = siblingRequire("namespaces/services/index.cjs");
+  const { CredentialService } = integrationsRequire("namespaces/services/index.cjs");
   const { ModelSecretService, FsSecretService } =
-    siblingRequire("secrets/index.cjs");
-  const { Secret } = siblingRequire("secrets/index.cjs");
-  const { Credential } = siblingRequire("namespaces/models/index.cjs");
+    integrationsRequire("secrets/index.cjs");
+  const { Secret } = integrationsRequire("secrets/index.cjs");
+  const { Credential } = integrationsRequire("namespaces/models/index.cjs");
 
   const credentialsMigration = readFileSync(CREDENTIALS_MIGRATION, "utf8");
   expect(credentialsMigration).toContain("ALTER TABLE secrets");
@@ -1036,7 +1037,7 @@ describe("cross-tenant credential isolation through GraphNodeCredentialResolver"
   liveIt(
     "enforces RLS for the application role and hides the other tenant's credential and secret rows",
     async () => {
-      const { runAsPrincipal } = siblingRequire(
+      const { runAsPrincipal } = integrationsRequire(
         "namespaces/rls/rls-bootstrap.service.cjs"
       );
       await runAsPrincipal(appClient, P1, async (executor: pg.Client) => {
@@ -1080,7 +1081,7 @@ describe("cross-tenant credential isolation through GraphNodeCredentialResolver"
   liveIt(
     "stamps Phase A credential writes and scopes each tenant's reads to its own rows",
     async () => {
-      const { runAsPrincipal } = siblingRequire(
+      const { runAsPrincipal } = integrationsRequire(
         "namespaces/rls/rls-bootstrap.service.cjs"
       );
 

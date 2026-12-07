@@ -25,13 +25,15 @@
  * the current tree (transactional credential reads plus transaction-local
  * principal binding) satisfies the positive controls.
  *
- * The installed `@decaf-ts/integrations` build has no credentials RLS/schema
- * support, so the workspace sibling build is required explicitly. The as-graph
- * jest `moduleNameMapper` pins every bare `@decaf-ts/*` import to as-graph's
- * copy, which keeps the decoration metadata registry shared between the
- * sibling `integrations` and `for-typeorm` builds. TypeORM itself must be the
- * sibling `for-typeorm` copy so `getMetadataArgsStorage()` is the same one the
- * sibling adapter decorates.
+ * The suite loads the published `@decaf-ts/integrations@1.4.0` and
+ * `@decaf-ts/for-typeorm@1.1.0` builds from this package's own node_modules
+ * (never a sibling checkout). The as-graph jest `moduleNameMapper` pins every
+ * bare `@decaf-ts/*` import to as-graph's copy, keeping the decoration metadata
+ * registry shared across the published builds. TypeORM is the published
+ * `for-typeorm` copy so `getMetadataArgsStorage()` is the same one the adapter
+ * decorates. The SQL migration and RLS schema fixture are vendored under
+ * `tests/fixtures/integrations/` because the published package does not ship
+ * SQL.
  */
 import { describe, it, expect, beforeAll, afterAll } from "@jest/globals";
 import { existsSync, readFileSync } from "node:fs";
@@ -47,29 +49,27 @@ import {
 jest.setTimeout(120_000);
 
 const AS_GRAPH_ROOT = resolve(__dirname, "../../../..");
-const INTEGRATIONS_ROOT = resolve(__dirname, "../../../../../integrations");
+const INTEGRATIONS_ROOT = join(
+  AS_GRAPH_ROOT,
+  "node_modules/@decaf-ts/integrations"
+);
 const INTEGRATIONS_LIB = join(INTEGRATIONS_ROOT, "lib/cjs");
-const FOR_TYPEORM_ROOT = resolve(__dirname, "../../../../../for-typeorm");
+const FOR_TYPEORM_ROOT = join(
+  AS_GRAPH_ROOT,
+  "node_modules/@decaf-ts/for-typeorm"
+);
 const FOR_TYPEORM_LIB = join(FOR_TYPEORM_ROOT, "lib/cjs");
 const RLS_TEMPLATE = join(INTEGRATIONS_LIB, "namespaces/rls/rls.template.cjs");
 const CREDENTIALS_MIGRATION = join(
-  INTEGRATIONS_ROOT,
-  "sql/004_credentials.sql"
+  AS_GRAPH_ROOT,
+  "tests/fixtures/integrations/004_credentials.sql"
 );
 const RLS_FIXTURE = join(
-  INTEGRATIONS_ROOT,
-  "tests/integration/namespaces/fixtures/postgres-rls-schema.sql"
+  AS_GRAPH_ROOT,
+  "tests/fixtures/integrations/postgres-rls-schema.sql"
 );
 
-if (
-  resolve(INTEGRATIONS_ROOT).startsWith(join(AS_GRAPH_ROOT, "node_modules"))
-) {
-  throw new Error(
-    "SAA-1162 must load the workspace integrations build, not the installed @decaf-ts/integrations package"
-  );
-}
-
-const MISSING_SIBLING = [
+const MISSING_PUBLISHED = [
   join(INTEGRATIONS_LIB, "namespaces/models/index.cjs"),
   join(INTEGRATIONS_LIB, "namespaces/services/index.cjs"),
   join(INTEGRATIONS_LIB, "namespaces/rls/rls-bootstrap.service.cjs"),
@@ -81,8 +81,8 @@ const MISSING_SIBLING = [
   RLS_FIXTURE,
 ].filter((path) => !existsSync(path));
 
-const SKIP_REASON = MISSING_SIBLING.length
-  ? `sibling workspace build/fixture unavailable: ${MISSING_SIBLING.join(", ")}`
+const SKIP_REASON = MISSING_PUBLISHED.length
+  ? `published workspace build/fixture unavailable: ${MISSING_PUBLISHED.join(", ")}`
   : undefined;
 
 function liveIt(name: string, test: () => Promise<void>): void {
@@ -152,7 +152,7 @@ function quoteLiteral(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
-function siblingRequire(relative: string): any {
+function integrationsRequire(relative: string): any {
   return require(join(INTEGRATIONS_LIB, relative));
 }
 
@@ -270,7 +270,7 @@ function alignStructuredColumnsWithFixture(): void {
 }
 
 function ensureSecretTimestampColumns(): void {
-  const { Secret } = siblingRequire("secrets/index.cjs");
+  const { Secret } = integrationsRequire("secrets/index.cjs");
   const { getMetadataArgsStorage } = require(
     join(FOR_TYPEORM_ROOT, "node_modules/typeorm")
   );
@@ -297,13 +297,13 @@ function ensureSecretTimestampColumns(): void {
 }
 
 function flavourModelsForTypeorm(): void {
-  // Load and initialize the sibling TypeORM adapter BEFORE the integrations
+  // Load and initialize the published TypeORM adapter BEFORE the integrations
   // models, so the models are decorated under the `type-orm` flavour from the
   // start. Re-flavouring an already default-flavoured `@pk` leaves the old
   // `pkOnCreate` handler registered without its handler arguments.
   const { TypeORMFlavour } = typeormRequire("index.cjs");
-  const models = siblingRequire("namespaces/models/index.cjs");
-  const { Secret, SecretPepper } = siblingRequire("secrets/index.cjs");
+  const models = integrationsRequire("namespaces/models/index.cjs");
+  const { Secret, SecretPepper } = integrationsRequire("secrets/index.cjs");
   const list = [
     "Tenant",
     "TenantProfile",
@@ -340,7 +340,7 @@ function flavourModelsForTypeorm(): void {
  * `namespaceRlsTypeORMOptions()` into its own options.
  */
 function namespaceRlsTypeORMOptions(options?: any): any {
-  return siblingRequire(
+  return integrationsRequire(
     "namespaces/rls/session-binding.cjs"
   ).namespaceRlsTypeORMOptions(options);
 }
@@ -459,11 +459,11 @@ function expectNoSecretLeak(value: any, marker: string): void {
 }
 
 async function seedEverything(): Promise<void> {
-  const { TenantService, PrincipalService, CredentialService } = siblingRequire(
+  const { TenantService, PrincipalService, CredentialService } = integrationsRequire(
     "namespaces/services/index.cjs"
   );
-  const { ModelSecretService } = siblingRequire("secrets/index.cjs");
-  const { Secret } = siblingRequire("secrets/index.cjs");
+  const { ModelSecretService } = integrationsRequire("secrets/index.cjs");
+  const { Secret } = integrationsRequire("secrets/index.cjs");
 
   const modelSecrets = new ModelSecretService();
   await modelSecrets.boot(
@@ -583,7 +583,7 @@ beforeAll(async () => {
     )} NOSUPERUSER NOBYPASSRLS`
   );
 
-  const { RlsBootstrapService } = siblingRequire(
+  const { RlsBootstrapService } = integrationsRequire(
     "namespaces/rls/rls-bootstrap.service.cjs"
   );
   const rls = new RlsBootstrapService();
@@ -690,9 +690,9 @@ beforeAll(async () => {
     expect.arrayContaining(["tenants", "principals"])
   );
 
-  const { ModelSecretService } = siblingRequire("secrets/index.cjs");
-  const { Secret } = siblingRequire("secrets/index.cjs");
-  const { CredentialService } = siblingRequire("namespaces/services/index.cjs");
+  const { ModelSecretService } = integrationsRequire("secrets/index.cjs");
+  const { Secret } = integrationsRequire("secrets/index.cjs");
+  const { CredentialService } = integrationsRequire("namespaces/services/index.cjs");
 
   const appModelSecrets = new ModelSecretService();
   await appModelSecrets.boot(
