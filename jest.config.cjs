@@ -110,11 +110,6 @@ const config = {
   collectCoverageFrom: ["src/**/*.{js,jsx,ts,tsx}", "!src/bin"],
   reporters: ["default"],
   watchman: false,
-  // The full suite boots real adapters/services (Redis, Postgres, Mastra,
-  // Dagster) and some leave handles open, so a plain `test:all` run prints
-  // "Jest did not exit" and hangs after the results are written. The release
-  // gate (`coverage` / `test:dist`) must terminate once the run completes.
-  forceExit: true,
 };
 
 // eslint-disable-next-line no-undef
