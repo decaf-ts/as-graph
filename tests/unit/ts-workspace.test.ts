@@ -100,7 +100,7 @@ function artifactFingerprint(
   ) as ArtifactFingerprint;
 }
 
-describe.skip("workspace build target", () => {
+describe("workspace build target", () => {
   let target: WorkspaceTarget;
   let workspaceModule: WorkspaceModule;
 
@@ -198,5 +198,29 @@ describe.skip("workspace build target", () => {
     const cjs = artifactFingerprint(cjsPath, "cjs");
     const esm = artifactFingerprint(esmPath, "esm");
     expect(esm).toEqual(cjs);
+  });
+
+  it("keeps the dist bundle in parity with the lib build", () => {
+    if (target !== "dist") return;
+
+    const libPath = path.join(ROOT, "lib", "cjs", "index.cjs");
+    if (!fs.existsSync(libPath)) {
+      throw new Error(
+        `Cannot assert dist/lib parity: ${libPath} is missing. ` +
+          `Run "npm run build:prod" before the dist pass.`
+      );
+    }
+
+    const dist = artifactFingerprint(workspaceTargetPath("dist"), "cjs");
+    const lib = artifactFingerprint(libPath, "cjs");
+
+    // A dropped/renamed export in the rolled-up bundle (or a behaviour drift
+    // introduced only at bundle time) must fail here even when the dist CJS
+    // and ESM artifacts agree with each other.
+    expect(dist.exports).toEqual(lib.exports);
+    expect(dist).toEqual(lib);
+    for (const name of PUBLIC_SURFACE) {
+      expect(dist.exports).toContain(name);
+    }
   });
 });
