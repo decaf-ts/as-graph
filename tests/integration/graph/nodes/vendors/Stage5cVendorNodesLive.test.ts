@@ -159,7 +159,7 @@ function stubReply(request: StubRequest): { status: number; body: unknown } {
   if (path === "/jira/rest/api/2/issue" && request.method === "POST") {
     return { status: 201, body: { id: "1", key: "P-1" } };
   }
-  if (path === "/jira/rest/api/2/search") {
+  if (path === "/jira/rest/api/3/search/jql") {
     return { status: 200, body: { issues: [{ key: "P-1" }] } };
   }
   if (path === "/v1/documents" && request.method === "POST") {
@@ -561,6 +561,9 @@ describe("Stage 5c vendor nodes through GraphRunService (loopback stub)", () => 
     );
     expect(searched.result?.outputs.result).toEqual({
       issues: [{ key: "P-1" }],
+      startAt: 0,
+      maxResults: 5,
+      total: 1,
     });
 
     const requests = requestsSince(before);
@@ -576,7 +579,9 @@ describe("Stage 5c vendor nodes through GraphRunService (loopback stub)", () => 
         labels: ["x"],
       },
     });
-    const search = requests.find((r) => r.path === "/jira/rest/api/2/search");
+    const search = requests.find(
+      (r) => r.path === "/jira/rest/api/3/search/jql"
+    );
     expect(search?.body).toEqual({ jql: "project = P", maxResults: 5 });
   });
 

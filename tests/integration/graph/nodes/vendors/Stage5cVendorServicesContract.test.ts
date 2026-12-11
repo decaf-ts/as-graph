@@ -545,7 +545,7 @@ describe("Stage 5c vendor service contracts — auth, path, body", () => {
     expect(request.body).toEqual({ transition: { id: "31" } });
 
     await service.search({ jql: "project = P", maxResults: 7, fields: ["summary"] });
-    request = requestFor((r) => decodedPath(r) === "/jira/rest/api/2/search");
+    request = requestFor((r) => decodedPath(r) === "/jira/rest/api/3/search/jql");
     expect(request.body).toEqual({
       jql: "project = P",
       maxResults: 7,
