@@ -1,3 +1,5 @@
+import type { GraphExecutionConfig } from "./execution";
+
 /**
  * Metadata keys under which graph, node and port metadata are stored.
  */
@@ -7,6 +9,12 @@ export enum GraphKeys {
   EDGE = `${GraphKeys.GRAPH}.edge`,
   PORT = `${GraphKeys.GRAPH}.port`,
   STATE = `${GraphKeys.GRAPH}.state`,
+  /**
+   * Workflow-level execution selection metadata written by
+   * `@driver`/`@config`/`@observability`. Kept separate from node display
+   * metadata so the selection never leaks into the canvas manifest.
+   */
+  EXECUTION = `${GraphKeys.GRAPH}.execution`,
 }
 
 /**
@@ -263,6 +271,13 @@ export type GraphWorkflowMetadata = GraphNodeMetadata & {
   connections?: GraphPortDefinition[];
   nodes?: GraphWorkflowNodeMetadata[];
   relations?: GraphWorkflowRelationMetadata[];
+  /**
+   * Execution selection authored via `@driver`/`@config`/`@observability`.
+   * Literal values are folded into `settings.execution`; resolver functions are
+   * registered in the process-local `GraphExecutionResolverRegistry` and
+   * serialized as a `{ "$resolver": "<ref>" }` reference plus a literal snapshot.
+   */
+  execution?: GraphExecutionConfig;
 };
 
 /**
@@ -803,6 +818,13 @@ export enum GraphExecutionEventType {
   VALIDATION_STARTED = "validation.started",
   VALIDATION_FAILED = "validation.failed",
   VALIDATION_COMPLETED = "validation.completed",
+
+  /** Admission-time driver selection (requested/effective engine id + source). */
+  DRIVER_SELECTED = "driver.selected",
+  /** Admission-time fallback to the deployment default (both ids recorded). */
+  DRIVER_FALLBACK_USED = "driver.fallbackUsed",
+  /** A C2-ish execution config key was ignored by the selected driver. */
+  CONFIG_IGNORED = "config.ignored",
 
   STORE_READ = "store.read",
   STORE_WRITE = "store.write",

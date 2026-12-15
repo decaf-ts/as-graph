@@ -231,8 +231,8 @@ describe("GraphError registry scan (SAA-2590)", () => {
     // GRAPH_BUS_TRANSPORT registered by SAA-2658; +6 P4-01 GRAPH_STOP_AND_ERROR
     // and GRAPH_WAIT_RESUME_* specs; +17 P4-03 compression/file-trigger/ical/
     // imap/rss codes registered by SAA-2877; +10 P4-04 TOTP/SSH/local-Git
-    // codes registered by SAA-2881).
-    expect(GRAPH_ERROR_SPECS.length).toBe(402);
+    // codes registered by SAA-2881; +7 SAA-4582 driver-selection codes).
+    expect(GRAPH_ERROR_SPECS.length).toBe(409);
     expect(REGISTERED.size).toBe(GRAPH_ERROR_SPECS.length);
     expect(GRAPH_NON_ERROR_LITERALS.length).toBe(49);
 
@@ -253,6 +253,29 @@ describe("GraphError registry scan (SAA-2590)", () => {
     expect(graphErrorSpec("GRAPH_STORE_ERROR")).toMatchObject({ status: 500 });
     expect(graphErrorSpec("GRAPH_BREAK_SIGNAL")).toMatchObject({
       controlSignal: true,
+    });
+    // SAA-4582: the admission-time driver-selection failure surface.
+    expect(graphErrorSpec("GRAPH_DRIVER_UNKNOWN")).toMatchObject({
+      status: 422,
+      name: "GraphDriverUnknownError",
+    });
+    expect(graphErrorSpec("GRAPH_DRIVER_UNAVAILABLE")).toMatchObject({
+      status: 501,
+    });
+    expect(graphErrorSpec("GRAPH_DRIVER_INVALID_SELECTOR")).toMatchObject({
+      status: 422,
+    });
+    expect(graphErrorSpec("GRAPH_DRIVER_RESOLVER_FAILED")).toMatchObject({
+      status: 500,
+    });
+    expect(graphErrorSpec("GRAPH_DRIVER_INELIGIBLE")).toMatchObject({
+      status: 501,
+    });
+    expect(graphErrorSpec("GRAPH_DRIVER_FEATURE_UNSUPPORTED")).toMatchObject({
+      status: 501,
+    });
+    expect(graphErrorSpec("GRAPH_DRIVER_RESUME_MISMATCH")).toMatchObject({
+      status: 409,
     });
   });
 });

@@ -442,10 +442,12 @@ export class GraphEngineEventSink implements GraphFrameAwareEventSink {
 
   /** Enriches, records (when bound), and dispatches a partial event. */
   async emit(event: Partial<GraphExecutionEvent>): Promise<void> {
+    // `create` assigns `id`, `sequence`, and `timestamp` itself; passing a
+    // throwaway timestamp here only allocated a `Date` that was immediately
+    // overwritten, once per emitted event.
     const built = this.eventFactory.create({
       id: "",
       sequence: 0,
-      timestamp: new Date(),
       runId: this.options.runId,
       parentRunId: this.options.parentRunId,
       workflowId: this.options.workflowId,

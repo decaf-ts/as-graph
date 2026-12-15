@@ -142,7 +142,7 @@ async function buildGraphDbAdapter(): Promise<Adapter<any, any, any, any> | unde
     includeTaskModels:
       process.env["GRAPH_RUN_QUEUE"]?.trim() === "task-engine" &&
       !process.env["GRAPH_TASK_ENGINE_REDIS_URL"]?.trim(),
-  });
+  }) as unknown as Promise<Adapter<any, any, any, any>>;
 }
 
 /** Builds a real `@mastra/core` runtime for the Mastra variant, lazily. */

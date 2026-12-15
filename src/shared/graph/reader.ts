@@ -17,6 +17,7 @@ import type {
 } from "./constants";
 import { PortDirection } from "./constants";
 import { resolveEffectiveColor, resolveEffectiveIcon } from "./constants";
+import type { GraphExecutionConfig } from "./execution";
 import { graphNamespacesOfModel } from "./auth";
 import "@decaf-ts/ui-decorators";
 
@@ -168,6 +169,22 @@ export function graphWorkflowMetadataOf<M extends Model>(
 ): GraphWorkflowMetadata | undefined {
   const resolved = resolveModel(model);
   return Metadata.get(resolved, GraphKeys.GRAPH) as GraphWorkflowMetadata | undefined;
+}
+
+/**
+ * @description Returns the execution-selection metadata written by `@driver`/`@config`/`@observability`.
+ * @summary Reads the `GraphKeys.EXECUTION` metadata from the resolved workflow model/class, when present.
+ * @template M The workflow model type.
+ * @param {GraphModelLike<M>} model - The workflow class or model carrying the execution decorators.
+ * @returns {GraphExecutionConfig | undefined} The authored execution config, or `undefined` when none was set.
+ */
+export function graphExecutionMetadataOf<M extends Model>(
+  model: GraphModelLike<M>
+): GraphExecutionConfig | undefined {
+  const resolved = resolveModel(model);
+  return Metadata.get(resolved, GraphKeys.EXECUTION) as
+    | GraphExecutionConfig
+    | undefined;
 }
 
 /**

@@ -146,6 +146,7 @@ export class GraphForeachLoopNode extends GraphNode<
               path: [...context.path, `iteration:${i}`],
               metadata: { item: sliceItems, index: i, slice },
               auth: context.auth,
+              inheritParentExecution: true,
             },
             context
           ),

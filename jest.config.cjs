@@ -66,6 +66,10 @@ const config = {
     // `jest.pdf.config.cjs` with `npm run test:unit:pdf` instead.
     "/tests/unit/graph/nodes/ReadPDFNode.test.ts",
     "/tests/integration/graph/nodes/io/ReadPDFLive.test.ts",
+    // The performance suite is a long-running benchmark, not a functional
+    // suite. Run it with `npm run test:performance`
+    // (`jest.performance.config.cjs`); keep it out of `test:all`.
+    "/tests/performance/",
   ],
   transformIgnorePatterns: [
     "node_modules/(?!(jose|@mastra|@ai-sdk|@workflow|@nestjs|@typespec|@azure|@google-cloud|.*proxy.*|.*agent.*|.*negotiate.*)/)",

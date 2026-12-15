@@ -23,7 +23,7 @@ npm install @decaf-ts/as-graph
 | Import | Contains |
 | --- | --- |
 | `@decaf-ts/as-graph` | Backend engine: `GraphExecutionEngine`, planning, validation, auth, loops, pinning, run lifecycle, value store, the built-in node classes, and the node-kind persistence service (`GraphNodeModelService`) |
-| `@decaf-ts/as-graph/shared` | UI-known contracts: `@node`/`@graph`/`@port` decorators, the canonical `GraphWorkflowDocument` and its builder/reader/serializer, manifest catalogue types, the persistable `GraphNodeModel` catalogue row with its manifest converters, constants, and frontend-safe execution-state projections |
+| `@decaf-ts/as-graph/shared` | UI-known contracts: `@node`/`@graph`/`@port` decorators, the `@driver`/`@config`/`@observability` execution-selection decorators and contracts, the canonical `GraphWorkflowDocument` and its builder/reader/serializer, manifest catalogue types, the persistable `GraphNodeModel` catalogue row with its manifest converters, constants, and frontend-safe execution-state projections |
 | `@decaf-ts/as-graph/nest` | NestJS HTTP/SSE wiring: catalogue, workflow persistence and run-lifecycle controllers |
 | `@decaf-ts/as-graph/ram` | Adapter-backed persistence: `GraphRunModel`/`GraphRunEventModel`/`GraphValueModel` and their `@repository()` classes, the `GraphNodeRepository` node-kind rows, the `RamGraphRunStore`/`RamGraphRunEventStore` stores, and the `createRamGraphAdapter` helper |
 | `@decaf-ts/as-graph/typeorm` | Durable production persistence: `createTypeormGraphAdapter({ dataSource })` — a `@decaf-ts/for-typeorm` Postgres adapter factory for the five as-graph decaf tables plus the mastra-layer decaf models (flavoured for the durable lane, `jsonb`-pinned structured columns, `synchronize: false`, bootstrap-owned DDL). See [Durable Postgres lane](#durable-postgres-lane-decaf-tsas-graphtypeorm) |
@@ -376,6 +376,138 @@ and the flavour-scoped `engine.listEngineWorkflows(flavour)` /
 `engine.getEngineWorkflow(flavour, workflowId)` counterparts, which fail closed
 with `GRAPH_EXECUTION_BACKEND_NOT_REGISTERED` (unknown flavour) or
 `GRAPH_BACKEND_WORKFLOWS_NOT_SUPPORTED` (no listing/lookup support).
+
+##### Per-workflow execution driver selection (`@driver` / `@config` / `@observability`)
+
+A workflow class can select its execution driver, native profile, and feature toggles at authoring
+time. Selection is **per workflow, resolved once at run admission**, never per node or mid-run.
+`@driver`, `@config`, and `@observability` are workflow-class decorators from
+`@decaf-ts/as-graph/shared`, applied alongside `@graph`:
+
+```typescript
+import { Model, model } from "@decaf-ts/decorator-validation";
+import {
+  config,
+  graph,
+  graphDecoratedWorkflowCompiler,
+} from "@decaf-ts/as-graph/shared";
+
+@graph("nightly-etl")
+@config({
+  driver: (ctx) => (ctx.env["GRAPH_SHADOW"] === "1" ? "mastra" : "local"),
+  profile: "native-throughput",
+  fallback: "strict",
+  observability: "sampled",
+  observabilitySampleRate: 0.25,
+  concurrency: 2,
+  native: {
+    events: { mode: "terminal", edgeEvents: false },
+    telemetry: { spans: false, metrics: false },
+  },
+})
+@model()
+export class NightlyEtlWorkflow extends Model {}
+
+const document = graphDecoratedWorkflowCompiler(NightlyEtlWorkflow);
+// document.settings.execution holds a JSON-safe {$resolver} reference + literal snapshot
+```
+
+`@driver(x)` is exactly `@config({ driver: x })` and `@observability(x)` is exactly
+`@config({ observability: x })`; for example:
+
+```typescript
+@graph("weekly-report")
+@driver("mastra")
+@observability("full")
+@model()
+export class WeeklyReportWorkflow extends Model {}
+```
+
+All three merge into one execution record under `GraphKeys.EXECUTION` (never node display
+metadata) in any order relative to `@graph`. Every `@config` field accepts a literal or a resolver
+function `(context) => value | null | undefined | Promise<...>` evaluated once at admission. The
+resolver context carries `workflowId`, the canonical `document`, optional `runId`/`tenant`/
+`environment`, the deployment default, and a read-only `env`. Resolvers are trusted host code,
+pure and side-effect free, bounded by a timeout of ~100 ms (`executionResolverTimeoutMs` on
+`GraphExecutionEngineConfig`, default `100`). A resolver value of `undefined`/`null` falls through
+to the next precedence level.
+
+**Serialization.** Literal values are folded into `document.settings.execution`. A resolver-bearing
+config is registered in the process-local `GraphExecutionResolverRegistry` under the stable
+`<workflowTag>:execution` reference; the document stores only `{ "$resolver": "<ref>" }` plus a
+JSON-safe literal snapshot when one can be derived. No function or code string ever enters the
+canonical document. When the workflow class is not loaded in the process (for example after a
+restart), the persisted snapshot is used, then the deployment default.
+
+**Precedence** (highest first): per-run operator override (`engine.execute(document, inputs, { driver })`
+/ `GraphExecutionOptions.driver`) → decorator resolver or literal → persisted literal snapshot →
+deployment default (`GRAPH_BACKEND_ENGINE`, default `local`). The run records `requestedEngineId`,
+`effectiveEngineId`, `source`, `profile`, and `fallbackUsed` in
+`result.metadata.execution`. A workflow that declares a selection or receives an override emits
+one `DRIVER_SELECTED` admission event, plus `DRIVER_FALLBACK_USED` / `CONFIG_IGNORED` as applicable;
+a workflow that opts into nothing keeps the deployment default and emits none.
+
+**Resolve-only selectors in v1.** `observability`, `observabilitySampleRate`, `replay`,
+`cacheLedger`, and the top-level `pinning` selector are resolved, validated, serialized, and
+recorded on the run's execution selection/metadata, but they are **not applied** to native or
+Mastra backend behaviour in SAA-4579; backend application is deferred to a follow-up ticket. (The
+`native.pinning` toggles `DCFG-8/9/10` are separate and are applied by the local driver.) The
+execution record is also rejected recursively with `GRAPH_DRIVER_INVALID_SELECTOR` if it contains
+unsafe prototype keys (`__proto__`, `constructor`, `prototype`) before admission resolution.
+
+**Native profiles.** The driver id stays `local`; `native` is its execution profile.
+`native-balanced` (default) preserves the existing local behaviour. `native-throughput` is the
+lean profile: `events.mode: "terminal"`, edge events off, `NODE_OUTPUT` payloads reduced to
+metadata, `events.retainInResult: "terminal"`, telemetry spans/metrics off, per-node run logger
+off, and error-payload stacks omitted.
+
+**The `native` toggle surface (DCFG-1…20).** Override the profile with a partial `native` bag; it
+is deep-merged over the profile preset, and the defaults preserve today's behaviour:
+
+- `events` (`DCFG-1…5`): `mode` (`full` | `coalesced` | `terminal`), `coalesceWindowMs`
+  (validated as non-negative finite; not yet applied to buffering), `edgeEvents`, `outputPayloads`
+  (`full` | `capped` | `metadata`; any non-`full` value replaces `NODE_OUTPUT.outputs` with
+  `outputsOmitted`/`outputKeys`), and `retainInResult` (`full` | `terminal` | `none`).
+  `coalesced` drops intermediate `RUNNING`/`BLOCKED` node-state updates while keeping final
+  states; `terminal` keeps terminal lifecycle events and node failures. These change
+  emitted/retained events only, never node results or workflow outputs.
+- `telemetry` (`DCFG-6/7`): per-node spans and metrics (currently `spans: false` disables both).
+- `pinning` (`DCFG-8/9/10`): pin reads, dependency fingerprints, and pin writes (`auto` | `off`;
+  `auto` honours a node's `automatic` pin strategy). `fingerprints: false` skips recursive
+  dependency fingerprinting on pin reads; `writes: "off"` suppresses automatic pin writes. These
+  fail closed when the document declares a pinnable node.
+- `scheduler` (`DCFG-11/12`): `kind: "layered"` (eager scheduling is not implemented and fails
+  closed) and `concurrency`, the in-flight node ceiling. Effective run concurrency resolves as
+  explicit caller option → engine `defaultOptions.concurrency` → inherited parent/loop selection →
+  `@config.concurrency` → `native.scheduler.concurrency` → default `4`.
+- `checkpoint` (`DCFG-13`): `mode: "none"` only; mid-run checkpointing fails closed.
+- `logging.runLogger` (`DCFG-15`, `false` returns a shared non-forwarding logger),
+  `plan.cache` (`DCFG-16`, default `true`: keeps the per-plan data-edge and manifest port-id
+  caches and shared stateless pinning collaborators; `false` rebuilds them per use with identical
+  node results), and `errorPayload.stack` (`DCFG-17`, omitted when `false`).
+- `values` (`DCFG-14`), `abort` (`DCFG-18`), `auth` (`DCFG-19`), and `budget` (`DCFG-20`) are
+  correctness-mandatory (`C0`): a document that tries to disable them fails closed with
+  `GRAPH_DRIVER_FEATURE_UNSUPPORTED`. Unknown top-level `native` keys are ignored with one
+  `CONFIG_IGNORED` event each.
+
+**Admission and fail-closed routing.** A host makes additional drivers routable alongside its
+default backend through `GraphExecutionEngineConfig.drivers` / `defaultEngineId` /
+`knownDriverIds`, `GraphExecutionModuleOptions.drivers`, or
+`GraphBackendHostOptions.additionalEngines`. At admission the resolved driver routes to its
+registered backend. The **node-dialect gate** admits a `local`/`native` run only for
+engine-agnostic nodes: a Mastra-only kind (for example `core.agent.*` or `core.io.browser`) forces
+Mastra and fails closed on any other driver (`GRAPH_LOCAL_UNSUPPORTED_NODE_KIND` on local,
+`GRAPH_DRIVER_INELIGIBLE` otherwise). A node kind the selected backend declares unsupported fails
+`GRAPH_DRIVER_FEATURE_UNSUPPORTED`. There is no silent downgrade: an unknown id fails
+`GRAPH_DRIVER_UNKNOWN`, a known but unregistered id fails `GRAPH_DRIVER_UNAVAILABLE`, a non-string
+or empty selector fails `GRAPH_DRIVER_INVALID_SELECTOR`, and a thrown or timed-out resolver fails
+`GRAPH_DRIVER_RESOLVER_FAILED`. Only an explicitly configured `fallback: "default"` may admit on
+the deployment default, at admission only, recording both requested and effective ids. A
+sub-workflow child (`core.flow.executeSubWorkflow`) is a separate run and resolves its own driver;
+a loop body, which is not a run, inherits the parent run's driver. Cross-driver resume of a single
+run is **not validated in v1**: resume uses the engine's current backend. `GRAPH_DRIVER_RESUME_MISMATCH`
+remains registered/reserved and is not emitted; run engine identity and fail-closed cross-driver
+resume are deferred to a follow-up ticket.
 
 ##### Workflow seeding
 
@@ -1062,6 +1194,11 @@ Run lifecycle and cached/pinned-value persistence always flows through Decaf rep
 | `createRamGraphAdapter(alias?)` | Creates and initializes a `RamAdapter` (tests); production passes a durable adapter — see [Durable Postgres lane](#durable-postgres-lane-decaf-tsas-graphtypeorm) |
 | `createGraphValueRepository(adapter)` | Factory for a fresh `GraphValueRepository` instance over the provided adapter |
 
+Cached/pinned values read back as `GraphCachedValue` expose `createdAt`, `updatedAt`, and
+`expiresAt` as true ISO-8601 strings: `GraphValueRepository` round-trips the persisted `Date`
+before calling `toISOString()` so Decaf's date-model locale format never leaks into cached-value
+timestamps.
+
 ```typescript
 import { RamGraphRunStore, createRamGraphAdapter } from "@decaf-ts/as-graph/ram";
 
@@ -1212,6 +1349,7 @@ an authenticated owner user is rejected with `401`) and can be relaxed to `"opti
 | `initAdapter` / `adapterUser` | Secure-default adapter bootstrap: only `initAdapter: true` installs a standalone `RamAdapter`; otherwise the host must have configured a Decaf adapter via `DecafModule.forRoot(...)`, and construction fails closed with a `GraphStoreError` when none is current |
 | `valueAdapter` | Adapter backing cached/pinned value persistence; falls back to the globally configured adapter (`Adapter.current`) |
 | `runAdapter` | Adapter backing run and run-event persistence; falls back to `valueAdapter`, then to `Adapter.current`. Runs and run events always persist through the adapter-backed `@repository()` stores (`RamGraphRunStore` / `RamGraphRunEventStore`) — never a process-local map |
+| `drivers` / `defaultEngineId` / `knownDriverIds` | Additional `GraphExecutionBackend`s made routable at admission for per-workflow driver selection (SAA-4579), the deployment default driver id, and driver ids recognised even when unregistered; when `drivers` is omitted only `backend` is routable |
 | `seedWorkflows` | Canonical workflow documents seeded into the active backend at boot through the backend's `seedWorkflows` seam (see [Workflow seeding](#workflow-seeding)) |
 | `credentialAuthorizer` | Stage-8 credential existence/authorization hook wired into the engine's document validator; without it, credential checks are shape/type-only |
 | `authHandler` | `AuthHandler` class installed via `DecafAuthModule.forRoot` (the for-nest pattern; typical values: `KeycloakAuthHandler` / `KeycloakNamespaceAuthHandler` from `@decaf-ts/integrations/nest`). It primes every request context with the authenticated `user` / `roles` / `namespaces` / `organization`, which `GraphAuthValidator` authorizes each workflow and node against |
@@ -1294,7 +1432,7 @@ the backend and the UI together with `concurrently`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `GRAPH_BACKEND_ENGINE` | `local` | `local` \| `mastra` \| `dagster`; an unknown value fails closed with `GRAPH_BACKEND_ENGINE_UNKNOWN` |
+| `GRAPH_BACKEND_ENGINE` | `local` | Deployment default execution driver: `local` \| `mastra` \| `dagster`. A workflow's `@driver`/`@config` selection can override it per run (see [Per-workflow execution driver selection](#per-workflow-execution-driver-selection-driver--config--observability)); an unknown value fails closed with `GRAPH_BACKEND_ENGINE_UNKNOWN` |
 | `GRAPH_BACKEND_PORT` | `3000` | Backend HTTP port (the standalone binary also accepts the port as its first argument) |
 | `DAGSTER_GRAPHQL_URL` | unset | Read-only Dagster client target. Without it the dagster backend still boots and serves the manifest, but the catalogue reports `NOT_SUPPORTED` (`501`) |
 | `DAGSTER_EXECUTION_ENABLED` | `false` | Opt-in gate for launching/replaying existing Dagster runs |
@@ -1432,13 +1570,14 @@ infra is skipped honestly rather than faked.
 | `npm run test:unit` / `test:integration` / `test:e2e` | Run the Jest unit / integration / e2e suites |
 | `npm run test:unit:pdf` | Run the `ReadPDFNode` unit suite through `jest.pdf.config.cjs`; `pdf-parse`'s `pdfjs-dist` fake worker needs the Node `--experimental-vm-modules` runtime, so the file stays excluded from the default Jest config and runs first in `test:all` (and therefore in `test`, `test:dist`, `coverage`, `prepare-pr`, and `prepare-release`) |
 | `npm run test:evals` | Run the standalone eval suite (`jest -c jest.eval.config.cjs` over `tests/evals/*.eval.ts`; never picked up by the main Jest config) |
+| `npm run test:performance` | Run the local-driver performance suite (`jest.performance.config.cjs`, `tests/performance/drivers.performance.test.ts`), reporting p50/p95/p99, runs/s, events/s and peak RSS to `var/benchmarks/`; excluded from `test:all` |
 | `npm run test:all` | Run the entire Jest suite (unit, integration, e2e) plus the `test:unit:pdf` lane; the in-band run of ~290 suites exceeds Node's default ~4 GB heap, so it sets `--max-old-space-size=8192` (inherited by `coverage`, `test:dist`, `prepare-pr`, and `prepare-release`) |
 | `npm run test:dist` | Re-run the full suite against the compiled artifacts: a `TEST_TARGET=lib` pass retargets every source-relative import to `lib/cjs` through `scripts/jest-target-resolver.cjs` (run `npm run build` first — a missing emitted file fails loudly), then a `TEST_TARGET=dist` pass exercises the rolled-up `dist/as-graph.cjs` bundle through `tests/unit/ts-workspace.test.ts` (the bundle exposes only the package barrel, so the deep-import suites stay on the lib pass). See [Test target selection](#test-target-selection) |
 | `npm run prepare-pr` / `prepare-release` | Lint-fix, production build, coverage, and the docs build; `prepare-release` additionally runs both `test:dist` target passes so the release is certified against `lib` and `dist`, not just the sources |
 | `npm run test:circular` | Check the source for circular dependencies |
 | `npm run coverage` | Test run with coverage into `workdocs/reports/coverage` |
 | `npm run lint` / `lint-fix` | ESLint |
-| `npm run docs` | Build the generated JSDoc site into `docs/` |
+| `npm run docs` | Regenerate `README.md` from `workdocs/Readme.md` (via `markdown-include`) and build the generated JSDoc site into `docs/` |
 | `npm run uml` / `drawings` | Render `workdocs/uml/*.puml` and `workdocs/drawings/*.drawio` into `workdocs/resources` |
 | `repo:readme` | Regenerate `README.md` from `workdocs/Readme.md` |
 

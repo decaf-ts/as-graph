@@ -9,6 +9,8 @@ export * from "./GraphExecutionResult";
 export * from "./GraphExecutionFrame";
 export * from "./GraphExecutionBackend";
 export * from "./GraphExecutionBackendRegistry";
+export * from "./GraphExecutionResolver";
+export * from "./GraphDriverRouter";
 export * from "./GraphCodeMode";
 export * from "./LocalGraphExecutionBackend";
 export * from "./GraphExecutionEngine";

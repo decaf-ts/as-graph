@@ -16,6 +16,7 @@ import type {
   GraphNodeInstance,
   GraphWorkflowDocument,
 } from "../../shared/graph";
+import { Logging } from "@decaf-ts/logging";
 import type { Logger } from "@decaf-ts/logging";
 
 import { GraphExecutionEventType } from "../../shared/graph";
@@ -32,6 +33,25 @@ import type { GraphAuthData } from "../auth";
 import { graphAuthDataFromRecord, graphAuthDataOf } from "../auth";
 import type { GraphExecutionEngine } from "./GraphExecutionEngine";
 import { GraphBinaryAccess } from "../binary/GraphBinaryAccess";
+
+/**
+ * Shared fallback logger returned when a run disables per-node run-logger
+ * construction (`DCFG-15`, `native.logging.runLogger: false`). It carries no
+ * per-node attributes and does not forward `GRAPH_RUN_LOG` events, so no
+ * `GraphRunLogger` is built per node execution.
+ */
+let sharedDisabledRunLogger: Logger | undefined;
+/**
+ * @description Returns the shared fallback logger used when per-node run-logger construction is disabled.
+ * @summary Lazily creates one `GraphRun` logger for the whole process.
+ * @returns {Logger} The shared, forwarding-free run logger.
+ */
+function disabledRunLogger(): Logger {
+  if (!sharedDisabledRunLogger) {
+    sharedDisabledRunLogger = Logging.for("GraphRun");
+  }
+  return sharedDisabledRunLogger;
+}
 
 function stringArrayOf(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
@@ -51,7 +71,21 @@ function stringArrayOf(value: unknown): string[] | undefined {
  * §4.3).
  */
 export class GraphExecutionContext extends Context {
-  private readonly runLogger?: GraphRunLogger;
+  /**
+   * Lazily-created `ctx.logger`. Most data/flow nodes never touch `logger`, and
+   * building a `GraphRunLogger` (which resolves a Decaf logger + attribute
+   * config) on every node execution was per-node overhead paid for nothing.
+   * The logger is constructed on first access with identical options.
+   */
+  private runLogger?: GraphRunLogger;
+  // Options used to lazily construct the per-node `GraphRunLogger` on first
+  // `logger` access. Kept as a line comment because better-docs cannot parse
+  // the ConstructorParameters<...>[0] type annotation into a JSDoc @type.
+  private readonly loggerOptions: ConstructorParameters<
+    typeof GraphRunLogger
+  >[0];
+  /** Whether `ctx.logger` constructs a per-node attributed run logger (`DCFG-15`). */
+  private readonly runLoggerEnabled: boolean;
 
   /**
    * @param runId - Unique identifier for the current execution run.
@@ -71,6 +105,9 @@ export class GraphExecutionContext extends Context {
    *   sandbox continuation at the host boundary.
    * @param limits - Effective engine execution limits (loop iteration
    *   ceilings) for the run, read by loop node executors.
+   * @param runLoggerEnabled - Whether `ctx.logger` constructs a per-node
+   *   attributed run logger (`DCFG-15`). When `false` a shared, forwarding-free
+   *   logger is returned instead.
    */
   constructor(
     readonly runId: GraphRunId,
@@ -84,9 +121,11 @@ export class GraphExecutionContext extends Context {
     readonly metadata: Record<string, unknown> = {},
     readonly engine?: GraphExecutionEngine,
     readonly abortSignal?: AbortSignal,
-    readonly limits?: GraphExecutionLimits
+    readonly limits?: GraphExecutionLimits,
+    runLoggerEnabled: boolean = true
   ) {
     super();
+    this.runLoggerEnabled = runLoggerEnabled;
     // Bind the resolved principal facts (already merged into the run metadata by
     // the engine) onto this context's cache, so `graphAuthDataOf(context)`
     // resolves them when this context is forwarded as the contextual arg to a
@@ -102,7 +141,7 @@ export class GraphExecutionContext extends Context {
       operation: "execute",
     });
     const user = typeof metadata?.["user"] === "string" ? metadata["user"] : null;
-    this.runLogger = new GraphRunLogger({
+    this.loggerOptions = {
       runId,
       workflowId,
       nodeId: node.id,
@@ -117,7 +156,7 @@ export class GraphExecutionContext extends Context {
       forward: async (event) => {
         await this.emit(event);
       },
-    });
+    };
   }
 
   /**
@@ -143,6 +182,10 @@ export class GraphExecutionContext extends Context {
   }
 
   override get logger(): Logger {
+    if (!this.runLoggerEnabled) return disabledRunLogger();
+    if (!this.runLogger && this.loggerOptions) {
+      this.runLogger = new GraphRunLogger(this.loggerOptions);
+    }
     return this.runLogger!;
   }
 

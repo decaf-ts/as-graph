@@ -198,7 +198,9 @@ export abstract class DatabaseNode extends GraphNode<
       ),
       alias
     );
-    const adapterContext = new Context();
+    const adapterContext = new Context() as unknown as Parameters<
+      InstanceType<typeof TypeORMAdapter>["prepare"]
+    >[2];
     try {
       await adapter.initialize(adapterContext);
       const raw = await adapter.raw<unknown, true>(

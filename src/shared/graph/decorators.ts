@@ -16,6 +16,12 @@ import type {
 } from "./constants";
 import type { GraphValueSchema } from "./catalog/GraphValueSchema";
 import type { GraphJsonValue } from "./document/GraphJsonValue";
+import type {
+  GraphExecutionConfig,
+  GraphExecutionValueOrResolver,
+  GraphObservabilityLevel,
+  GraphConfiguredDriverId,
+} from "./execution";
 import { graphPortsOf } from "./reader";
 import { registerNode, registerWorkflow } from "./registry";
 
@@ -52,7 +58,22 @@ export function node(
 }
 
 /**
- * Marks a class as a workflow and registers it in the workflow registry.
+ * @description Marks a class as a workflow, registers it in the workflow registry, and stores its workflow metadata.
+ * @summary Class decorator that derives the workflow's input, output, and connection ports and preserves any
+ * `@driver`/`@config`/`@observability` execution metadata attached before the `uimodel` wrapper replaces the
+ * constructor.
+ * @param {string} [tag] - Optional workflow tag; defaults to `graph.kind`.
+ * @param {GraphWorkflowMetadata} [graph] - Optional workflow metadata; declared ports are derived from the class when omitted.
+ * @param {Record<string, any>} [props] - Optional UI model properties forwarded to `uimodel`.
+ * @returns {Function} The reusable Decaf decoration for `GraphKeys.GRAPH`.
+ * @function graph
+ * @example
+ * ```ts
+ * @graph("nightly-etl")
+ * @driver("local")
+ * export class NightlyEtlWorkflow {}
+ * ```
+ * @category Class Decorators
  */
 export function graph(
   tag?: string,
@@ -79,7 +100,19 @@ export function graph(
           graph?.connections ||
           ports.filter((port) => port.direction === PortDirection.CONNECTION),
       };
+      // `@driver`/`@config`/`@observability` may run before `@graph` (class
+      // decorators apply bottom-up). Their selection lives under a separate
+      // metadata key; capture it before the uimodel wrapper can replace the
+      // constructor, then re-attach it to the final decorated constructor.
+      const execution = Metadata.get(
+        target as any,
+        GraphKeys.EXECUTION
+      ) as GraphExecutionConfig | undefined;
       const result = apply(uimodel(tag, props), metadata(GraphKeys.GRAPH, meta))(target);
+      const decorated = (result ?? target) as object;
+      if (execution !== undefined) {
+        Metadata.set(decorated as any, GraphKeys.EXECUTION, execution);
+      }
       registerWorkflow(target as Constructor);
       return result;
     };
@@ -91,6 +124,107 @@ export function graph(
       args: [tag, graph, props],
     })
     .apply();
+}
+
+/**
+ * @description Merges a partial execution configuration into the target's execution metadata.
+ * @summary Writes the target's {@link GraphKeys.EXECUTION} metadata so `@driver` and `@observability` are
+ * exact wrappers over `@config` and share a single resolution path.
+ * @param {object} target - The decorated workflow class or constructor.
+ * @param {GraphExecutionConfig} patch - The partial execution configuration fields to merge.
+ * @returns {void}
+ * @function mergeExecutionMetadata
+ */
+function mergeExecutionMetadata(
+  target: object,
+  patch: GraphExecutionConfig
+): void {
+  const existing =
+    (Metadata.get(target as any, GraphKeys.EXECUTION) as
+      | GraphExecutionConfig
+      | undefined) ?? {};
+  Metadata.set(target as any, GraphKeys.EXECUTION, { ...existing, ...patch });
+}
+
+/**
+ * @description Sets the full execution configuration of a workflow class (driver, profile, observability,
+ * fallback, concurrency, and the native feature bag).
+ * @summary Workflow-class decorator that merges into `GraphKeys.EXECUTION` metadata. Literal values are folded
+ * into the canonical document; resolver functions are registered in the process-local resolver registry and
+ * serialized as a `{ "$resolver": "<ref>" }` reference plus a literal snapshot, so a function or code string
+ * never enters the canonical document.
+ * @param {GraphExecutionConfig} [options] - Partial execution configuration; every field accepts a literal or a
+ * resolver evaluated once at run admission.
+ * @returns {ClassDecorator} The class decorator that writes the execution metadata.
+ * @function config
+ * @example
+ * ```ts
+ * @graph("nightly-etl")
+ * @config({ driver: "local", profile: "native-throughput", fallback: "strict" })
+ * export class NightlyEtlWorkflow { ... }
+ * ```
+ * @category Class Decorators
+ */
+export function config(
+  options: GraphExecutionConfig = {}
+): ClassDecorator {
+  return function innerConfig(target: any) {
+    mergeExecutionMetadata(target, options);
+    return target;
+  };
+}
+
+/**
+ * @description Selects the execution driver for a workflow class.
+ * @summary Workflow-class decorator equivalent to `@config({ driver: selector })`. The selector is a literal
+ * driver id/`"auto"` or a resolver evaluated once at run admission; it participates in the fixed precedence
+ * (per-run override, decorator resolver, persisted snapshot, deployment default).
+ * @param {GraphExecutionValueOrResolver<GraphConfiguredDriverId>} selector - The literal driver id/`"auto"` or
+ * resolver returning one.
+ * @returns {ClassDecorator} The class decorator that writes the driver selection.
+ * @function driver
+ * @example
+ * ```ts
+ * @graph("nightly-etl")
+ * @driver("local")
+ * export class NightlyEtlWorkflow {}
+ * ```
+ * @category Class Decorators
+ */
+export function driver(
+  selector: GraphExecutionValueOrResolver<GraphConfiguredDriverId>
+): ClassDecorator {
+  return function innerDriver(target: any) {
+    mergeExecutionMetadata(target, { driver: selector });
+    return target;
+  };
+}
+
+/**
+ * @description Declares the workflow's observability level selector for a workflow class.
+ * @summary Workflow-class decorator equivalent to `@config({ observability: level })`. In v1 the selector
+ * is resolved, validated, serialized, and recorded on the run's execution selection; it is not applied to
+ * native or Mastra backend behaviour (backend application deferred to a follow-up ticket). The graph event
+ * contract, run-bus/SSE, and visual state stay on regardless of the level.
+ * @param {GraphExecutionValueOrResolver<GraphObservabilityLevel>} level - The literal `"off"`, `"sampled"`, or
+ * `"full"` level or a resolver returning one.
+ * @returns {ClassDecorator} The class decorator that writes the observability selection.
+ * @function observability
+ * @example
+ * ```ts
+ * @graph("nightly-etl")
+ * @observability("sampled")
+ * export class NightlyEtlWorkflow {}
+ * ```
+ * @category Class Decorators
+ */
+export function observability(
+  level: GraphExecutionValueOrResolver<GraphObservabilityLevel>
+): ClassDecorator {
+  return function innerObservability(target: any) {
+    mergeExecutionMetadata(target, { observability: level });
+    return target;
+  };
 }
 
 /**

@@ -145,6 +145,7 @@ export class GraphUntilLoopNode extends GraphNode<
               parentRunId: context.runId,
               path: [...context.path, `iteration:${iteration}`],
               auth: context.auth,
+              inheritParentExecution: true,
             },
             context
           ),

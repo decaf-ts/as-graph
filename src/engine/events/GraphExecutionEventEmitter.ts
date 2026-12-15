@@ -35,6 +35,11 @@ export class GraphExecutionEventEmitter
    * cannot crash the workflow execution.
    */
   async updateObservers(event: GraphExecutionEvent): Promise<void> {
+    // Hot path: a run with no observers (the common case for a headless
+    // execution) must not pay for an empty array, an empty `Promise.all`, or a
+    // microtask hop per emitted event. Behaviour is unchanged: there is simply
+    // nothing to dispatch.
+    if (this.observers.size === 0) return;
     await Promise.all(
       Array.from(this.observers).map(async (observer) => {
         try {

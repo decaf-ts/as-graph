@@ -149,6 +149,7 @@ export class GraphBatchesLoopNode extends GraphNode<
               path: [...context.path, `batch:${i}`],
               metadata: { batch, index: i, batchSize },
               auth: context.auth,
+              inheritParentExecution: true,
             },
             context
           ),

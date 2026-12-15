@@ -8,9 +8,21 @@ import type {
   GraphWorkflowRelationMetadata,
 } from "../constants";
 import {
+  graphExecutionMetadataOf,
   graphLeafPortsOf,
   graphWorkflowDefinitionOf,
 } from "../reader";
+import type {
+  GraphExecutionConfig,
+  GraphExecutionDocumentRecord,
+  GraphExecutionSnapshot,
+} from "../execution";
+import {
+  GRAPH_EXECUTION_RESOLVER_KEY,
+  GraphExecutionResolverRegistry,
+  graphExecutionSnapshotOf,
+  isGraphExecutionResolver,
+} from "../execution";
 import {
   graphDeclaredInputKeysOf,
   graphNodeClassMetadataOf,
@@ -129,7 +141,76 @@ export function graphDecoratedWorkflowCompiler(
   });
   builder.setUi(graphWorkflowUiStateOf(options));
   builder.setMetadata(graphDocumentMetadataOf(definition));
+  builder.setExecution(graphExecutionRecordOf(workflow, definition));
   return builder.build();
+}
+
+/**
+ * @description Serializes a workflow's execution selection into a JSON-safe document record.
+ * @summary Literal fields are folded into a persisted snapshot. A resolver-bearing config is registered in
+ * the process-local {@link GraphExecutionResolverRegistry} under the stable `<workflowTag>:execution`
+ * reference; the document stores only `{ "$resolver": "<ref>" }` plus the literal snapshot fallback. A
+ * function or code string never enters the canonical document.
+ * @param {GraphDecoratedWorkflowInput} workflow - The decorated workflow class or instance being compiled.
+ * @param {GraphWorkflowDefinition} definition - The resolved workflow definition supplying tag/kind fallbacks.
+ * @returns {GraphExecutionDocumentRecord | undefined} The JSON-safe record, or `undefined` when the workflow declared no execution selection.
+ */
+function graphExecutionRecordOf(
+  workflow: GraphDecoratedWorkflowInput,
+  definition: GraphWorkflowDefinition
+): GraphExecutionDocumentRecord | undefined {
+  let execution: GraphExecutionConfig | undefined;
+  try {
+    execution =
+      graphExecutionMetadataOf(workflow as never) ?? definition.workflow?.execution;
+  } catch {
+    execution = definition.workflow?.execution;
+  }
+  if (!execution) return undefined;
+
+  const derived: GraphExecutionSnapshot = {};
+  let hasResolver = false;
+  const capture = <K extends keyof GraphExecutionSnapshot>(
+    key: K,
+    value: unknown
+  ): void => {
+    if (value === undefined) return;
+    if (isGraphExecutionResolver(value as never)) {
+      hasResolver = true;
+      return;
+    }
+    (derived as Record<string, unknown>)[key] = value;
+  };
+  capture("driver", execution.driver);
+  capture("profile", execution.profile);
+  capture("fallback", execution.fallback);
+  capture("observability", execution.observability);
+  capture("observabilitySampleRate", execution.observabilitySampleRate);
+  capture("replay", execution.replay);
+  capture("cacheLedger", execution.cacheLedger);
+  capture("pinning", execution.pinning);
+  capture("concurrency", execution.concurrency);
+  capture("native", execution.native);
+
+  const snapshot = graphExecutionSnapshotOf({
+    ...derived,
+    ...(execution.snapshot ?? {}),
+  });
+
+  if (!hasResolver) return snapshot;
+
+  const tag =
+    definition.tag ||
+    definition.name ||
+    definition.workflow?.kind ||
+    definition.kind ||
+    "workflow";
+  const ref = GraphExecutionResolverRegistry.refFor(tag);
+  GraphExecutionResolverRegistry.register(ref, execution);
+  return {
+    [GRAPH_EXECUTION_RESOLVER_KEY]: ref,
+    ...(snapshot ? { snapshot } : {}),
+  };
 }
 
 function resolveGraphWorkflowDefinition(

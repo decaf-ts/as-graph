@@ -129,6 +129,9 @@ function resolveGraphAuthEnabled(
  * Options for {@link GraphExecutionModule.forRoot}: adapter bootstrapping
  * plus per-API (catalogue, workflows, runs) authentication and limit
  * configuration.
+ *
+ * @property {Array} drivers - Every enabled execution driver the host registered (SAA-4579). A workflow's
+ * `@driver`/`@config` selection at run admission routes among these; when omitted only `backend` is routable.
  */
 export interface GraphExecutionModuleOptions {
   /**
@@ -184,6 +187,16 @@ export interface GraphExecutionModuleOptions {
    * wrapper does this) so the manifest and the per-engine catalogue agree.
    */
   backend?: GraphExecutionBackend<any>;
+  // Every enabled execution driver the host registered (SAA-4579). A workflow's
+  // `@driver`/`@config` selection at run admission routes among these. When
+  // omitted only `backend` is routable, preserving single-engine behaviour.
+  // Documented via the interface @property tag because better-docs cannot parse
+  // the readonly generic-array type annotation into JSDoc.
+  drivers?: readonly GraphExecutionBackend<any>[];
+  /** The deployment default driver id (`GRAPH_BACKEND_ENGINE`). */
+  defaultEngineId?: string;
+  /** Driver ids this deployment recognises even when not yet registered. */
+  knownDriverIds?: readonly string[];
   /**
    * Async factory constructing the active backend at engine-boot time
    * (SAA-836 O1). Used when the backend needs awaited host wiring (for
@@ -482,6 +495,13 @@ export class GraphExecutionModule {
           await engine.boot({
             ...config,
             ...(backend ? { backend } : {}),
+            ...(options.drivers ? { drivers: options.drivers } : {}),
+            ...(options.defaultEngineId
+              ? { defaultEngineId: options.defaultEngineId }
+              : {}),
+            ...(options.knownDriverIds
+              ? { knownDriverIds: options.knownDriverIds }
+              : {}),
             ...(options.seedWorkflows
               ? { seedWorkflows: options.seedWorkflows }
               : {}),

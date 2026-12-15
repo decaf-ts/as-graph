@@ -142,7 +142,19 @@ export function graphNestLoopBodies(
   document: GraphWorkflowDocument
 ): GraphNestedLoopBodies {
   const issues: GraphLoopBodyLayoutIssue[] = [];
-  let nodes: GraphNodeInstance[] = [...(document.nodes ?? [])];
+  const submittedNodes = document.nodes ?? [];
+  // Fast path: a document with no loop kind and no editor placeholder is
+  // already canonical. Returning the submitted document avoids copying the
+  // node/edge arrays on every execution of that (very common) shape.
+  if (
+    !submittedNodes.some(
+      (node) => GRAPH_LOOP_BODY_ENTRY_PORTS[node.kind] !== undefined
+    ) &&
+    !submittedNodes.some(isGhost)
+  ) {
+    return { document, changed: false, issues };
+  }
+  let nodes: GraphNodeInstance[] = [...submittedNodes];
   let edges: GraphEdgeInstance[] = [...(document.edges ?? [])];
   let changed = false;
 

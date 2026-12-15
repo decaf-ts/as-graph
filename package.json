@@ -144,6 +144,7 @@
     "start:backend:dagster": "GRAPH_BACKEND_ENGINE=dagster node ./lib/cjs/nest/graph/main.cjs",
     "test": "npm run test:all",
     "bench:run-queues": "node ./scripts/benchmark-run-queues.cjs",
+    "test:performance": "jest --config jest.performance.config.cjs --runInBand",
     "ddl:asgraph": "node ./scripts/generate-asgraph-ddl.cjs",
     "ddl:mastra": "node ./scripts/generate-mastra-ddl.cjs",
     "test:unit": "jest --testPathPatterns=\"/tests/unit\" --passWithNoTests --detectOpenHandles",

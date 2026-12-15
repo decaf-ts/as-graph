@@ -9,8 +9,10 @@
  * symbols from there and engine-private symbols from here.
  */
 import type {
+  GraphConfiguredDriverId,
   GraphCredentialReference,
   GraphJsonValue,
+  GraphNativeDriverFeatures,
   GraphNodeInstance,
   GraphWorkflowDocument,
 } from "../shared/graph";
@@ -87,6 +89,25 @@ export interface GraphExecutionOptions {
    * workflow and each node before execution, and bound to the execution logger.
    */
   auth?: GraphAuthData;
+  /**
+   * Operator per-run driver override (highest precedence, emergency/debug only).
+   * It is not part of the authored workflow semantics: the decorator resolver,
+   * persisted snapshot, and deployment default follow it.
+   */
+  driver?: GraphConfiguredDriverId;
+  /**
+   * The resolved native feature set for this run, populated by the facade from
+   * `@driver`/`@config` at admission. The local/native driver reads it; other
+   * drivers may ignore it. Additive and optional.
+   */
+  nativeFeatures?: GraphNativeDriverFeatures;
+  /**
+   * Internal nested-execution flag for loop bodies (which are not runs): when
+   * true with a `parentRunId`, the nested execution inherits the parent run's
+   * resolved execution selection (driver, profile, native features, source and
+   * fallback) instead of resolving its own or the deployment default.
+   */
+  inheritParentExecution?: boolean;
 }
 
 /**

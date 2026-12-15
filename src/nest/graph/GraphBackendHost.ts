@@ -249,6 +249,13 @@ export interface GraphBackendHostOptions {
    */
   seedWorkflows?: readonly GraphWorkflowDocument[];
   /**
+   * Additional engine variants to also boot and register for run-admission
+   * routing (SAA-4579). The selected `variant` stays the deployment default;
+   * each additional variant is constructed best-effort (a variant whose host
+   * wiring is absent is skipped) and passed as a routable `drivers` entry.
+   */
+  additionalEngines?: readonly GraphEngineVariant[];
+  /**
    * Existing module options to extend. The host overrides only `backend` and
    * `engines.defaultEngineId`, so a caller keeps its auth, limits, adapter, and
    * rate-limit configuration.
@@ -277,18 +284,18 @@ export interface GraphBackendHost {
 }
 
 /**
- * Constructs and registers the backend for the selected variant. The local
- * variant constructs nothing: the engine's built-in default backend is the
- * reference interpreter, so the host leaves `backend` unset and the engine
- * registers it during boot.
- *
- * @param options - The host options.
- * @returns The constructed backend, or `undefined` for the local variant.
+ * @description Constructs and registers the backend for one engine variant.
+ * @summary The local variant constructs nothing: the engine's built-in default backend is the reference
+ * interpreter, so the host leaves `backend` unset and the engine registers it during boot.
+ * @param {GraphBackendHostOptions} options - The host options (per-variant wiring and base options).
+ * @param {GraphEngineVariant} [variant] - The engine variant to build; defaults to `options.variant`.
+ * @returns {Promise<GraphExecutionBackend | undefined>} The constructed backend, or `undefined` for the local variant.
  */
 async function buildGraphBackend(
-  options: GraphBackendHostOptions
+  options: GraphBackendHostOptions,
+  variant: GraphEngineVariant = options.variant
 ): Promise<GraphExecutionBackend | undefined> {
-  switch (options.variant) {
+  switch (variant) {
     case "mastra": {
       // SAA-836 M6: the mastra backend loads at runtime, so booting the
       // mastra variant never loads the dagster engine code.
@@ -339,6 +346,30 @@ export async function createGraphBackendHost(
   const { variant } = options;
   const backend = await buildGraphBackend(options);
 
+  // Boot every additionally enabled engine (best-effort: a variant whose host
+  // wiring is absent is skipped rather than failing the host) so admission can
+  // route a workflow's `@driver` selection to it. The selected variant stays the
+  // deployment default.
+  const extraDrivers: GraphExecutionBackend[] = [];
+  const requestedExtras = new Set(options.additionalEngines ?? []);
+  requestedExtras.delete(variant);
+  for (const extra of requestedExtras) {
+    try {
+      if (extra === "local") {
+        const { LocalGraphExecutionBackend } = await import(
+          "../../engine/execution/LocalGraphExecutionBackend"
+        );
+        extraDrivers.push(new LocalGraphExecutionBackend());
+        continue;
+      }
+      const built = await buildGraphBackend(options, extra);
+      if (built) extraDrivers.push(built);
+    } catch {
+      // Best-effort: an engine whose runtime wiring is unavailable at boot is
+      // simply not registered; a run that selects it fails closed.
+    }
+  }
+
   // Select the variant as the registry current so the engine facade's default
   // backend (used by `GET /graph/workflows` and the run lifecycle) follows it.
   GraphExecutionBackendRegistry.setCurrent(variant);
@@ -347,6 +378,7 @@ export async function createGraphBackendHost(
   const moduleOptions: GraphExecutionModuleOptions = {
     ...base,
     ...(backend ? { backend } : {}),
+    ...(extraDrivers.length ? { drivers: extraDrivers } : {}),
     ...(options.seedWorkflows
       ? { seedWorkflows: options.seedWorkflows }
       : {}),

@@ -116,8 +116,11 @@ export async function resolveGraphNodeParameters(
   evaluator: CodeSandboxEvaluator | undefined,
   scope: GraphExpressionScope = {}
 ): Promise<Record<string, GraphJsonValue>> {
+  if (!node.parameters) return {};
+  const entries = Object.entries(node.parameters);
+  if (entries.length === 0) return {};
   const resolved: Record<string, GraphJsonValue> = {};
-  for (const [key, value] of Object.entries(node.parameters ?? {})) {
+  for (const [key, value] of entries) {
     resolved[key] = isGraphValueTemplate(value)
       ? await evaluateGraphValueTemplate(value, node.id, inputs, evaluator, scope)
       : value;
@@ -216,7 +219,17 @@ export function collectGraphNodeCredentials(
   manifest: Pick<GraphNodeManifest, "parameters">
 ): GraphResolvedCredentials {
   const credentials: GraphResolvedCredentials = {};
-  for (const parameter of manifest.parameters ?? []) {
+  const declaredParameters = manifest.parameters ?? [];
+  const extra = (node.metadata ?? {})["credentials"];
+  const hasExtraCredentials =
+    !!extra &&
+    typeof extra === "object" &&
+    !Array.isArray(extra) &&
+    Object.keys(extra as Record<string, unknown>).length > 0;
+  // Most nodes declare no credential parameters and carry no credential
+  // metadata; skip the full scan in that common case.
+  if (declaredParameters.length === 0 && !hasExtraCredentials) return credentials;
+  for (const parameter of declaredParameters) {
     if (parameter.type !== "credential") continue;
     const value: unknown = (node.parameters ?? {})[parameter.id];
     if (typeof value === "string" && value.length > 0) {
@@ -231,8 +244,7 @@ export function collectGraphNodeCredentials(
       };
     }
   }
-  const extra = (node.metadata ?? {})["credentials"];
-  if (extra && typeof extra === "object" && !Array.isArray(extra)) {
+  if (hasExtraCredentials) {
     for (const [key, raw] of Object.entries(
       extra as Record<string, GraphJsonValue>
     )) {

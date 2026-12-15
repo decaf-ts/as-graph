@@ -28,7 +28,10 @@ import { document, edge, node, port } from "../../../src/workflows/builders";
 import { runFixtureDocument } from "../../fixtures/workflow-engine";
 import { webhookFormFixture } from "../../../src/workflows/basic/webhook-form.workflow";
 import { foreachBreakDocument } from "../../../src/workflows/basic/foreach-break.workflow";
-import { isGraphBinaryReference } from "../../../src/shared/graph";
+import {
+  isGraphBinaryReference,
+  type GraphWorkflowDocument,
+} from "../../../src/shared/graph";
 import {
   resetGraphInjectables,
   resetGraphValueAdapter,
@@ -318,4 +321,206 @@ describe("Mastra engine — engine-neutral node parity", () => {
     expect(result.status).toBe("succeeded");
     expect(result.outputs.end).toEqual({ n: 3 });
   });
+  /**
+   * SAA-4587 parity matrix: the same shared-node documents must produce the same
+   * final status/outputs on the local and Mastra engines. Rows: conditional
+   * branch, disabled-node skip, foreach loop, and a same-driver sub-workflow
+   * boundary. Existing rows above keep their dedicated assertions.
+   */
+  it("matches local final state across the shared-node parity matrix", async () => {
+    const branchDoc = document({
+      id: "mastra-matrix-branch",
+      inputs: [port("value")],
+      outputs: [port("then"), port("else")],
+      nodes: [
+        node("branch", "core.flow.if", {
+          condition: {
+            op: "gt",
+            left: { path: "value" },
+            right: { const: 0 },
+          } as never,
+          else: true,
+        }),
+      ],
+      edges: [
+        edge("b0", ["workflow", "value"], ["node", "branch", "value"]),
+        edge("b1", ["node", "branch", "then"], ["workflow", "then"]),
+        edge("b2", ["node", "branch", "else"], ["workflow", "else"]),
+      ],
+    });
+
+    const disabledDoc = document({
+      id: "mastra-matrix-disabled",
+      inputs: [port("value")],
+      outputs: [port("result")],
+      nodes: [
+        node("skip", "core.data.limit", { maxItems: 1 }, { disabled: true }),
+        node("keep", "core.data.limit", { maxItems: 5 }),
+      ],
+      edges: [
+        edge("d0", ["workflow", "value"], ["node", "skip", "value"]),
+        edge("d1", ["node", "skip", "result"], ["node", "keep", "value"]),
+        edge("d2", ["node", "keep", "result"], ["workflow", "result"]),
+      ],
+    });
+
+    const loopBody = document({
+      id: "mastra-matrix-foreach-body",
+      inputs: [port("item")],
+      outputs: [port("result")],
+      nodes: [node("limit", "core.data.limit", { maxItems: 1 })],
+      edges: [
+        edge("l0", ["workflow", "item"], ["node", "limit", "value"]),
+        edge("l1", ["node", "limit", "result"], ["workflow", "result"]),
+      ],
+    });
+    const foreachDoc = document({
+      id: "mastra-matrix-foreach",
+      inputs: [port("items")],
+      outputs: [port("result")],
+      nodes: [
+        node(
+          "loop",
+          "core.loop.foreach",
+          { itemPort: "item", resultPort: "result" },
+          { loop: { body: loopBody } }
+        ),
+      ],
+      edges: [
+        edge("f0", ["workflow", "items"], ["node", "loop", "items"]),
+        edge("f1", ["node", "loop", "completed"], ["workflow", "result"]),
+      ],
+    });
+
+    const subChild = document({
+      id: "mastra-matrix-child",
+      inputs: [port("value")],
+      outputs: [port("result")],
+      nodes: [node("delay", "core.flow.delay", {})],
+      edges: [
+        edge("s0", ["workflow", "value"], ["node", "delay", "value"]),
+        edge("s1", ["node", "delay", "value"], ["workflow", "result"]),
+      ],
+    });
+    const subParent = document({
+      id: "mastra-matrix-sub",
+      inputs: [port("value")],
+      outputs: [port("result")],
+      nodes: [
+        node("sub", "core.flow.executeSubWorkflow", {
+          workflow: subChild,
+          mode: "once",
+        }),
+      ],
+      edges: [
+        edge("p0", ["workflow", "value"], ["node", "sub", "value"]),
+        edge("p1", ["node", "sub", "result"], ["workflow", "result"]),
+      ],
+    });
+
+    const whileBody = document({
+      id: "mastra-matrix-while-body",
+      inputs: [port("in")],
+      outputs: [port("out")],
+      nodes: [
+        node(
+          "inc",
+          "core.utility.code",
+          {},
+          {
+            inputBindings: {
+              code: { mode: "literal", value: "return { n: $input.data.n + 1 };" },
+            },
+          }
+        ),
+      ],
+      edges: [
+        edge("w0", ["workflow", "in"], ["node", "inc", "data"]),
+        edge("w1", ["node", "inc", "result"], ["workflow", "out"]),
+      ],
+    });
+    const whileDoc = document({
+      id: "mastra-matrix-while",
+      inputs: [port("start")],
+      outputs: [port("end")],
+      nodes: [
+        node(
+          "loop",
+          "core.loop.while",
+          {
+            inputPort: "in",
+            outputPort: "out",
+            condition: { type: "code", code: "return $input.n < 3;" },
+          },
+          { loop: { body: whileBody } }
+        ),
+      ],
+      edges: [
+        edge("wh0", ["workflow", "start"], ["node", "loop", "state"]),
+        edge("wh1", ["node", "loop", "state"], ["workflow", "end"]),
+      ],
+    });
+
+    const failureDoc = document({
+      id: "mastra-matrix-failure",
+      inputs: [port("value")],
+      outputs: [port("result")],
+      nodes: [
+        node(
+          "boom",
+          "core.utility.code",
+          {},
+          {
+            inputBindings: {
+              code: { mode: "literal", value: "throw new Error('parity boom');" },
+            },
+          }
+        ),
+      ],
+      edges: [
+        edge("x0", ["workflow", "value"], ["node", "boom", "data"]),
+        edge("x1", ["node", "boom", "result"], ["workflow", "result"]),
+      ],
+    });
+
+    const rows: {
+      name: string;
+      document: GraphWorkflowDocument;
+      inputs: Record<string, unknown>;
+    }[] = [
+      { name: "branch-then", document: branchDoc, inputs: { value: 5 } },
+      { name: "branch-else", document: branchDoc, inputs: { value: -1 } },
+      {
+        name: "disabled-skip",
+        document: disabledDoc,
+        inputs: { value: [1, 2, 3] },
+      },
+      { name: "while", document: whileDoc, inputs: { start: { n: 0 } } },
+      { name: "foreach", document: foreachDoc, inputs: { items: [1, 2, 3] } },
+      { name: "sub-workflow", document: subParent, inputs: { value: 7 } },
+      { name: "failure", document: failureDoc, inputs: { value: 1 } },
+    ];
+
+    for (const row of rows) {
+      const local = await runFixtureDocument(row.document, row.inputs);
+      const mastra = await engine.execute(row.document, row.inputs);
+      const statuses = (result: typeof local) =>
+        Object.fromEntries(
+          Object.entries(result.nodeResults).map(([id, node]) => [
+            id,
+            node.status,
+          ])
+        );
+      expect({ row: row.name, status: mastra.status, outputs: mastra.outputs }).toEqual({
+        row: row.name,
+        status: local.status,
+        outputs: local.outputs,
+      });
+      expect({ row: row.name, statuses: statuses(mastra) }).toEqual({
+        row: row.name,
+        statuses: statuses(local),
+      });
+    }
+  });
+
 });

@@ -138,6 +138,77 @@ function callerAuthOf(args: readonly unknown[]): GraphAuthData {
 
 
 /**
+ * Internal feature switches for the local execution driver (SAA-4292
+ * hardening). Every switch defaults to the behaviour the driver had before the
+ * hardening, so omitting this input changes nothing. It is deliberately a
+ * minimal internal input rather than the SAA-4287 `@driver`/`@observability`
+ * decorator contract: it lets a run skip collaborators that are pure
+ * observability or cache reads, without introducing a driver SPI or changing
+ * node semantics, the document, the event contract, or the run lifecycle.
+ */
+export interface LocalExecutionFeatures {
+  /**
+   * Read pinned/cached node values before executing a node (subject to the
+   * existing per-run `usePinnedValues` option). Defaults to `true`.
+   */
+  pinning: boolean;
+  /**
+   * Wrap each node execution in a `graph.node` telemetry span and record the
+   * `graph_node_duration_seconds` metric. Defaults to `true`. With no
+   * OpenTelemetry provider installed the instrumentation is a no-op, but it
+   * still pays span/attribute allocation per node, so a latency-sensitive host
+   * may disable it without changing execution or events.
+   */
+  telemetry: boolean;
+}
+
+/** The pre-hardening default: every feature switch enabled. */
+export const DEFAULT_LOCAL_EXECUTION_FEATURES: Readonly<LocalExecutionFeatures> =
+  Object.freeze({ pinning: true, telemetry: true });
+
+/** Per-plan, lazily-built index of the data edges the executor actually walks. */
+interface LocalPlanEdgeIndex {
+  /** Data edges keyed by target node id (workflow-boundary targets excluded). */
+  incomingData: Map<string, GraphExecutionPlanEdge[]>;
+  /** Data edges keyed by source node id (workflow-boundary sources excluded). */
+  outgoingData: Map<string, GraphExecutionPlanEdge[]>;
+}
+
+/** Cached declared port-id sets for an effective node manifest. */
+interface LocalManifestPortIndex {
+  inputs: Set<string>;
+  outputs: Set<string>;
+}
+
+/** Cached declared port-id sets keyed by the stable manifest object. */
+const manifestPortIndexes = new WeakMap<object, LocalManifestPortIndex>();
+
+/**
+ * Returns (and caches, when enabled) the declared input/output id sets for a
+ * node manifest. The manifest object is stable for a catalogue-resolved node,
+ * so rebuilding these sets on every node execution was pure per-run overhead.
+ *
+ * @param manifest - The effective node manifest.
+ * @param cache - Whether to use the shared per-manifest cache (`DCFG-16`).
+ * @returns The port-id sets, freshly built when `cache` is `false`.
+ */
+function manifestPortIndex(
+  manifest: GraphExecutionPlanNode["manifest"],
+  cache = true
+): LocalManifestPortIndex {
+  if (cache) {
+    const cached = manifestPortIndexes.get(manifest);
+    if (cached) return cached;
+  }
+  const index: LocalManifestPortIndex = {
+    inputs: new Set(manifest.inputs.map((port) => port.id)),
+    outputs: new Set(manifest.outputs.map((port) => port.id)),
+  };
+  if (cache) manifestPortIndexes.set(manifest, index);
+  return index;
+}
+
+/**
  * Configuration for the {@link LocalGraphExecutionBackend}.
  */
 export interface LocalGraphExecutionBackendConfig
@@ -159,6 +230,11 @@ export interface LocalGraphExecutionBackendConfig
    * backend preserves the direct read path.
    */
   engine?: GraphExecutionEngine;
+  /**
+   * Internal feature switches for the local driver. Omitted fields default to
+   * the pre-hardening behaviour (all enabled).
+   */
+  features?: Partial<LocalExecutionFeatures>;
 }
 
 /**
@@ -222,6 +298,17 @@ export class LocalGraphExecutionBackend
   private codeSandboxEvaluator?: CodeSandboxEvaluator;
   private workflowStore?: GraphBackendWorkflowStore;
   private engine?: GraphExecutionEngine;
+  /** Effective internal feature switches (default: pre-hardening behaviour). */
+  private features: LocalExecutionFeatures = { ...DEFAULT_LOCAL_EXECUTION_FEATURES };
+  /** Per-plan data-edge indexes, built once per plan object. */
+  private readonly planEdgeIndexes = new WeakMap<
+    GraphExecutionPlan,
+    LocalPlanEdgeIndex
+  >();
+  /** Stateless pinning collaborators, shared instead of rebuilt per node. */
+  private readonly pinningPolicy = new GraphPinningPolicy();
+  private readonly pinningDependencyResolver =
+    new GraphPinningDependencyResolver();
   /** Cooperative waits backing the `resumeOn: "webhook"` Wait mode. */
   private readonly waitResumeRegistry = new GraphWaitResumeRegistry();
 
@@ -245,6 +332,10 @@ export class LocalGraphExecutionBackend
     this.codeSandboxEvaluator = config.codeSandboxEvaluator;
     this.workflowStore = config.workflowStore;
     this.engine = config.engine;
+    this.features = {
+      ...DEFAULT_LOCAL_EXECUTION_FEATURES,
+      ...(config.features ?? {}),
+    };
   }
 
   /**
@@ -437,6 +528,158 @@ export class LocalGraphExecutionBackend
   }
 
   /**
+   * Returns the plan's data-only incoming/outgoing edge index, building it
+   * once per plan object when caching is enabled. The executor walks data
+   * edges for activation, input resolution, routing, and disabled-node
+   * pass-through; previously each of those calls re-filtered
+   * `plan.incomingByNode`/`outgoingByNode` for every node execution,
+   * allocating a throwaway array per node.
+   *
+   * @param plan - The run's execution plan.
+   * @param cache - Whether to use the per-plan cache (`DCFG-16`).
+   * @returns The cached (or freshly built) data-only edge index.
+   */
+  private planEdgeIndex(
+    plan: GraphExecutionPlan,
+    cache = true
+  ): LocalPlanEdgeIndex {
+    if (cache) {
+      const cached = this.planEdgeIndexes.get(plan);
+      if (cached) return cached;
+    }
+    const incomingData = new Map<string, GraphExecutionPlanEdge[]>();
+    const outgoingData = new Map<string, GraphExecutionPlanEdge[]>();
+    for (const edge of plan.edges) {
+      if (edge.type !== "data") continue;
+      if (edge.targetNodeId !== GRAPH_WORKFLOW_BOUNDARY) {
+        const list = incomingData.get(edge.targetNodeId);
+        if (list) list.push(edge);
+        else incomingData.set(edge.targetNodeId, [edge]);
+      }
+      if (edge.sourceNodeId !== GRAPH_WORKFLOW_BOUNDARY) {
+        const list = outgoingData.get(edge.sourceNodeId);
+        if (list) list.push(edge);
+        else outgoingData.set(edge.sourceNodeId, [edge]);
+      }
+    }
+    const index: LocalPlanEdgeIndex = { incomingData, outgoingData };
+    if (cache) this.planEdgeIndexes.set(plan, index);
+    return index;
+  }
+
+  /** Whether `DCFG-16` per-plan caching is enabled for the run. */
+  private planCacheEnabled(opts: GraphExecutionOptions): boolean {
+    return opts.nativeFeatures?.plan.cache !== false;
+  }
+
+  /**
+   * @description Returns whether a native event mode keeps an event.
+   * @summary `terminal` keeps only the workflow terminal lifecycle, node failures, and the
+   * admission/validation events; `edgeEvents: false` drops edge events; `coalesced` drops the intermediate
+   * `RUNNING`/`BLOCKED` visual states but always keeps the final node state. Terminal events are never dropped.
+   * @param {GraphExecutionOptions["nativeFeatures"]} native - The resolved native feature set, when any.
+   * @param {Partial<GraphExecutionEvent>} event - The candidate event before dispatch.
+   * @returns {boolean} `true` when the event should be emitted under the native mode.
+   */
+  private shouldEmitNativeEvent(
+    native: GraphExecutionOptions["nativeFeatures"],
+    event: Partial<GraphExecutionEvent>
+  ): boolean {
+    if (!native) return true;
+    const type = event.type;
+    if (type === undefined) return true;
+    if (type === GraphExecutionEventType.EDGE_STATE_CHANGED && !native.events.edgeEvents) {
+      return false;
+    }
+    if (type === GraphExecutionEventType.EDGE_VALUE_ROUTED && !native.events.edgeEvents) {
+      return false;
+    }
+    if (native.events.mode === "terminal") {
+      return (
+        type === GraphExecutionEventType.NODE_FAILED ||
+        type === GraphExecutionEventType.WORKFLOW_STARTED ||
+        type === GraphExecutionEventType.WORKFLOW_PLANNED ||
+        type === GraphExecutionEventType.WORKFLOW_COMPLETED ||
+        type === GraphExecutionEventType.WORKFLOW_FAILED ||
+        type === GraphExecutionEventType.WORKFLOW_CANCELLED ||
+        type === GraphExecutionEventType.WORKFLOW_SUSPENDED ||
+        type === GraphExecutionEventType.WORKFLOW_RESUMED
+      );
+    }
+    if (native.events.mode === "coalesced") {
+      if (type === GraphExecutionEventType.NODE_STATE_CHANGED) {
+        const status = (event as { payload?: { state?: string } }).payload?.state;
+        if (status === GraphVisualState.RUNNING || status === GraphVisualState.BLOCKED) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  /**
+   * @description Projects a native event's output payload for `DCFG-4`.
+   * @summary Only `NODE_OUTPUT` payloads are capped/stripped; the node's own result and value routing are
+   * never affected. Non-full modes replace `outputs` with `outputsOmitted` and `outputKeys`.
+   * @param {GraphExecutionOptions["nativeFeatures"]} native - The resolved native feature set, when any.
+   * @param {Partial<GraphExecutionEvent>} event - The event to project.
+   * @returns {Partial<GraphExecutionEvent>} The original event, or a copy with the projected payload.
+   */
+  private projectNativeEvent(
+    native: GraphExecutionOptions["nativeFeatures"],
+    event: Partial<GraphExecutionEvent>
+  ): Partial<GraphExecutionEvent> {
+    if (!native || native.events.outputPayloads === "full") return event;
+    if (event.type !== GraphExecutionEventType.NODE_OUTPUT) return event;
+    const payload = (event as { payload?: Record<string, unknown> }).payload;
+    if (!payload || !("outputs" in payload)) return event;
+    const { outputs, ...rest } = payload;
+    const keys =
+      outputs && typeof outputs === "object" && !Array.isArray(outputs)
+        ? Object.keys(outputs as Record<string, unknown>)
+        : [];
+    return {
+      ...event,
+      payload: {
+        ...rest,
+        outputsOmitted: true,
+        outputKeys: keys,
+      },
+    } as Partial<GraphExecutionEvent>;
+  }
+
+  /**
+   * @description Applies `DCFG-5` result-retention to an execution result.
+   * @summary `terminal` keeps only terminal lifecycle events and node failures, `none` returns an empty
+   * array, and the default `full` is unchanged.
+   * @param {GraphExecutionResult} result - The execution result to project.
+   * @param {GraphExecutionOptions["nativeFeatures"]} native - The resolved native feature set, when any.
+   * @returns {GraphExecutionResult} The result with its `events` array reduced according to the retention mode.
+   */
+  private applyNativeRetention(
+    result: GraphExecutionResult,
+    native: GraphExecutionOptions["nativeFeatures"]
+  ): GraphExecutionResult {
+    const mode = native?.events.retainInResult ?? "full";
+    if (mode === "full") return result;
+    if (mode === "none") return { ...result, events: [] };
+    return {
+      ...result,
+      events: result.events.filter(
+        (event) =>
+          event.type === GraphExecutionEventType.NODE_FAILED ||
+          event.type === GraphExecutionEventType.WORKFLOW_STARTED ||
+          event.type === GraphExecutionEventType.WORKFLOW_PLANNED ||
+          event.type === GraphExecutionEventType.WORKFLOW_COMPLETED ||
+          event.type === GraphExecutionEventType.WORKFLOW_FAILED ||
+          event.type === GraphExecutionEventType.WORKFLOW_CANCELLED ||
+          event.type === GraphExecutionEventType.WORKFLOW_SUSPENDED ||
+          event.type === GraphExecutionEventType.WORKFLOW_RESUMED
+      ),
+    };
+  }
+
+  /**
    * Executes a validated/resolved workflow's plan against the facade-owned
    * frame carried by the request's event sink.
    *
@@ -460,10 +703,12 @@ export class LocalGraphExecutionBackend
     const valueStore = frame.valueStore;
     const runId = frame.runId;
     const path = opts.path ?? [];
+    const native = opts.nativeFeatures;
     const emitFn = async (
       partial: Partial<GraphExecutionEvent>
     ): Promise<void> => {
-      await sink.emit(partial);
+      if (!this.shouldEmitNativeEvent(native, partial)) return;
+      await sink.emit(this.projectNativeEvent(native, partial));
     };
 
     try {
@@ -496,12 +741,15 @@ export class LocalGraphExecutionBackend
         payload: { outputs: valueStore.getWorkflowOutputs() },
       });
 
-      return buildGraphExecutionResult(
-        frame,
-        document,
-        inputs,
-        GraphExecutionStatus.SUCCEEDED,
-        opts.metadata
+      return this.applyNativeRetention(
+        buildGraphExecutionResult(
+          frame,
+          document,
+          inputs,
+          GraphExecutionStatus.SUCCEEDED,
+          opts.metadata
+        ),
+        native
       );
     } catch (error) {
       // A cooperative `GraphBreakSignal` is loop-control flow, not a workflow
@@ -512,7 +760,7 @@ export class LocalGraphExecutionBackend
         throw error;
       }
       frame.finish();
-      const errorPayload = this.toErrorPayload(error);
+      const errorPayload = this.toErrorPayload(error, native);
 
       if (
         error instanceof GraphRunCancelledError ||
@@ -528,12 +776,15 @@ export class LocalGraphExecutionBackend
           error: errorPayload,
         });
 
-        return buildGraphExecutionResult(
-          frame,
-          document,
-          inputs,
-          GraphExecutionStatus.CANCELLED,
-          opts.metadata
+        return this.applyNativeRetention(
+          buildGraphExecutionResult(
+            frame,
+            document,
+            inputs,
+            GraphExecutionStatus.CANCELLED,
+            opts.metadata
+          ),
+          native
         );
       }
 
@@ -547,12 +798,15 @@ export class LocalGraphExecutionBackend
         error: errorPayload,
       });
 
-      return buildGraphExecutionResult(
-        frame,
-        document,
-        inputs,
-        GraphExecutionStatus.FAILED,
-        opts.metadata
+      return this.applyNativeRetention(
+        buildGraphExecutionResult(
+          frame,
+          document,
+          inputs,
+          GraphExecutionStatus.FAILED,
+          opts.metadata
+        ),
+        native
       );
     }
   }
@@ -569,15 +823,28 @@ export class LocalGraphExecutionBackend
   ): Promise<void> {
     const concurrency = Math.max(
       1,
-      opts.concurrency ?? GRAPH_DEFAULT_CONCURRENCY
+      Math.floor(
+        opts.concurrency ??
+          opts.nativeFeatures?.scheduler.concurrency ??
+          GRAPH_DEFAULT_CONCURRENCY
+      )
     );
-    const queue = [...nodes];
-
-    while (queue.length > 0) {
-      const batch = queue.splice(0, concurrency);
-      await Promise.all(
-        batch.map((node) => this.executeNode(frame, plan, node, opts, emitFn))
-      );
+    // Iterate the layer in place rather than copying it into a queue and
+    // splicing a batch out of that copy, and skip `Promise.all` for a
+    // single-node batch (the common shape of a linear graph).
+    for (let start = 0; start < nodes.length; start += concurrency) {
+      const end = Math.min(start + concurrency, nodes.length);
+      if (end - start === 1) {
+        await this.executeNode(frame, plan, nodes[start], opts, emitFn);
+        continue;
+      }
+      const pending: Promise<void>[] = [];
+      for (let cursor = start; cursor < end; cursor += 1) {
+        pending.push(
+          this.executeNode(frame, plan, nodes[cursor], opts, emitFn)
+        );
+      }
+      await Promise.all(pending);
     }
   }
 
@@ -592,7 +859,7 @@ export class LocalGraphExecutionBackend
     emitFn: (event: Partial<GraphExecutionEvent>) => Promise<void>
   ): Promise<void> {
     this.assertNotAborted(opts);
-    if (!this.isNodeActivated(frame, plan, planNode)) {
+    if (!this.isNodeActivated(frame, plan, planNode, opts)) {
       await this.skipInactiveNode(frame, plan, planNode, opts, emitFn);
       return;
     }
@@ -624,9 +891,20 @@ export class LocalGraphExecutionBackend
 
     const inputs = await this.resolveNodeInputs(frame, plan, planNode, opts);
 
-    // Cache-hit: check for a pinned value before executing the node
-    if (opts.usePinnedValues) {
-      const cached = await this.tryPinnedValue(frame, plan, planNode, inputs);
+    // Cache-hit: check for a pinned value before executing the node. The
+    // feature switch lets a run opt out of the pin store read; it defaults on.
+    if (
+      this.features.pinning &&
+      opts.nativeFeatures?.pinning.reads !== false &&
+      opts.usePinnedValues
+    ) {
+      const cached = await this.tryPinnedValue(
+        frame,
+        plan,
+        planNode,
+        inputs,
+        opts
+      );
       if (cached) {
         // A pinned value's files are held by the pin; the run reusing them
         // holds them too, so its binary endpoint serves them.
@@ -644,6 +922,7 @@ export class LocalGraphExecutionBackend
           plan,
           planNode,
           cached.outputs,
+          opts,
           emitFn
         );
 
@@ -706,7 +985,8 @@ export class LocalGraphExecutionBackend
         opts.metadata,
         this.engine,
         opts.abortSignal,
-        this.executionLimits(opts)
+        this.executionLimits(opts),
+        opts.nativeFeatures?.logging.runLogger !== false
       );
 
       const parameters = await this.resolveNodeParameters(
@@ -738,29 +1018,49 @@ export class LocalGraphExecutionBackend
         metadata: planNode.instance.metadata,
       };
 
-      const nodeStarted = performance.now();
+      const telemetry =
+        this.features.telemetry &&
+        opts.nativeFeatures?.telemetry.spans !== false;
+      const nodeStarted = telemetry ? performance.now() : 0;
       let nodeStatus = "succeeded";
       let rawOutputs: GraphExecutionValues | undefined;
       try {
-        rawOutputs = await withGraphSpan(
-          "graph.node",
-          {
-            "graph.run.id": frame.runId,
-            "graph.node.id": planNode.id,
-            "graph.node.kind": planNode.kind,
-          },
-          () => this.invokeExecutor(planNode, request, context) as Promise<GraphExecutionValues>
-        );
+        rawOutputs = telemetry
+          ? await withGraphSpan(
+              "graph.node",
+              {
+                "graph.run.id": frame.runId,
+                "graph.node.id": planNode.id,
+                "graph.node.kind": planNode.kind,
+              },
+              () =>
+                this.invokeExecutor(
+                  planNode,
+                  request,
+                  context
+                ) as Promise<GraphExecutionValues>
+            )
+          : ((await this.invokeExecutor(
+              planNode,
+              request,
+              context
+            )) as GraphExecutionValues);
       } catch (error) {
         nodeStatus = "failed";
         throw error;
       } finally {
-        graphMetrics.nodeDuration.record((performance.now() - nodeStarted) / 1000, {
-          kind: planNode.kind,
-          status: nodeStatus,
-        });
+        if (telemetry) {
+          graphMetrics.nodeDuration.record(
+            (performance.now() - nodeStarted) / 1000,
+            { kind: planNode.kind, status: nodeStatus }
+          );
+        }
       }
-      const validated = this.validateNodeOutputs(planNode, rawOutputs ?? {});
+      const validated = this.validateNodeOutputs(
+        planNode,
+        rawOutputs ?? {},
+        this.planCacheEnabled(opts)
+      );
       // Bytes leave the value flow here: every boundary downstream of this
       // point (value store, events, results, pins) sees references only.
       const outputs = binaryStore
@@ -768,7 +1068,7 @@ export class LocalGraphExecutionBackend
         : validated;
 
       frame.valueStore.setNodeOutputs(planNode.id, outputs);
-      this.routeOutgoingEdges(frame, plan, planNode, outputs, emitFn);
+      this.routeOutgoingEdges(frame, plan, planNode, outputs, opts, emitFn);
 
       const finishedAt = new Date();
       const result: GraphNodeExecutionResult = {
@@ -781,6 +1081,7 @@ export class LocalGraphExecutionBackend
         events: [],
       };
       frame.recordNodeResult(result);
+      await this.maybeAutoPin(frame, plan, planNode, opts);
 
       await emitFn({
         type: GraphExecutionEventType.NODE_COMPLETED,
@@ -805,7 +1106,7 @@ export class LocalGraphExecutionBackend
       // the enclosing loop executor observes it rather than a FAILED node.
       if (error instanceof GraphBreakSignal) throw error;
       const finishedAt = new Date();
-      const errorPayload = this.toErrorPayload(error);
+      const errorPayload = this.toErrorPayload(error, opts.nativeFeatures);
       const result: GraphNodeExecutionResult = {
         nodeId: planNode.id,
         status: GraphExecutionStatus.FAILED,
@@ -854,11 +1155,13 @@ export class LocalGraphExecutionBackend
   private isNodeActivated(
     frame: GraphExecutionFrame,
     plan: GraphExecutionPlan,
-    planNode: GraphExecutionPlanNode
+    planNode: GraphExecutionPlanNode,
+    opts: GraphExecutionOptions
   ): boolean {
-    const incoming = (plan.incomingByNode.get(planNode.id) ?? []).filter(
-      (edge) => edge.type === "data"
-    );
+    const incoming =
+      this.planEdgeIndex(plan, this.planCacheEnabled(opts)).incomingData.get(
+        planNode.id
+      ) ?? [];
     if (incoming.length === 0) return true;
     return incoming.some(
       (edge) =>
@@ -967,9 +1270,10 @@ export class LocalGraphExecutionBackend
     let outputs: GraphExecutionValues;
 
     if (behavior === "passThroughFirstInput") {
-      const firstIncoming = (plan.incomingByNode.get(planNode.id) ?? []).find(
-        (edge) => edge.type === "data"
-      );
+      const firstIncoming = this.planEdgeIndex(
+        plan,
+        this.planCacheEnabled(opts)
+      ).incomingData.get(planNode.id)?.[0];
       const firstOutput = planNode.manifest.outputs[0]?.id ?? "value";
       const value = firstIncoming
         ? frame.valueStore.getPort(
@@ -988,7 +1292,7 @@ export class LocalGraphExecutionBackend
     }
 
     frame.valueStore.setNodeOutputs(planNode.id, outputs);
-    this.routeOutgoingEdges(frame, plan, planNode, outputs, emitFn);
+    this.routeOutgoingEdges(frame, plan, planNode, outputs, opts, emitFn);
 
     const result: GraphNodeExecutionResult = {
       nodeId: planNode.id,
@@ -1044,17 +1348,23 @@ export class LocalGraphExecutionBackend
    * (§4.9): unknown outputs are rejected by default; missing required
    * outputs fail the node. Lenient transition manifests (legacy
    * executor-only registrations) are exempt until cutover.
+   *
+   * @param {GraphExecutionPlanNode} planNode - The node whose outputs are validated.
+   * @param {GraphExecutionValues} outputs - The raw executor outputs.
+   * @param {boolean} [cache=true] - Whether to reuse the shared per-manifest port-id index (`DCFG-16`).
+   * @returns {GraphExecutionValues} The validated outputs unchanged.
    */
   private validateNodeOutputs(
     planNode: GraphExecutionPlanNode,
-    outputs: GraphExecutionValues
+    outputs: GraphExecutionValues,
+    cache = true
   ): GraphExecutionValues {
     const manifest = planNode.manifest;
     if (manifest.policies?.allowUnknownOutputs === true) {
       return outputs;
     }
 
-    const declaredOutputs = new Set(manifest.outputs.map((port) => port.id));
+    const declaredOutputs = manifestPortIndex(manifest, cache).outputs;
     const unknownOutputs = Object.keys(outputs).filter(
       (key) => !declaredOutputs.has(key)
     );
@@ -1107,9 +1417,10 @@ export class LocalGraphExecutionBackend
     planNode: GraphExecutionPlanNode,
     opts: GraphExecutionOptions
   ): Promise<GraphExecutionValues> {
-    const incoming = (plan.incomingByNode.get(planNode.id) ?? []).filter(
-      (edge) => edge.type === "data"
-    );
+    const incoming =
+      this.planEdgeIndex(plan, this.planCacheEnabled(opts)).incomingData.get(
+        planNode.id
+      ) ?? [];
     // An entry (trigger) node has no upstream producer: the run payload is its
     // input. Seeding it keeps the local engine consistent with engines that
     // hand root steps the run's initial data, and gives a trigger something
@@ -1126,9 +1437,10 @@ export class LocalGraphExecutionBackend
       edgesByTarget.set(edge.targetPort, list);
     }
 
-    const declaredInputs = new Set(
-      planNode.manifest.inputs.map((port) => port.id)
-    );
+    const declaredInputs = manifestPortIndex(
+      planNode.manifest,
+      this.planCacheEnabled(opts)
+    ).inputs;
     for (const [targetPort, edges] of edgesByTarget) {
       if (edges.length === 1) {
         inputs[targetPort] = frame.valueStore.getPort(
@@ -1188,25 +1500,32 @@ export class LocalGraphExecutionBackend
   }
 
   /**
-   * Attempts to read a pinned value for the node. Returns the cached outputs
-   * when a valid pinned value exists, or `undefined` to proceed with normal
-   * execution.
+   * @description Attempts to read a pinned value for the node.
+   * @summary Returns the cached outputs when a valid pinned value exists, or `undefined` to proceed with
+   * normal execution. Dependency fingerprints are skipped when `native.pinning.fingerprints` is `false`.
+   * @param {GraphExecutionFrame} frame - The run frame holding the value store and node results.
+   * @param {GraphExecutionPlan} plan - The run's execution plan.
+   * @param {GraphExecutionPlanNode} planNode - The node whose pinned value is checked.
+   * @param {GraphExecutionValues} inputs - The resolved node inputs.
+   * @param {GraphExecutionOptions} opts - The effective run options and native features.
+   * @returns {Promise<GraphCachedValue | undefined>} The cached value, or `undefined` when no pin applies.
    */
   private async tryPinnedValue(
     frame: GraphExecutionFrame,
     plan: GraphExecutionPlan,
     planNode: GraphExecutionPlanNode,
-    inputs: GraphExecutionValues
+    inputs: GraphExecutionValues,
+    opts: GraphExecutionOptions
   ): Promise<GraphCachedValue | undefined> {
-    const policy = new GraphPinningPolicy();
+    const cache = this.planCacheEnabled(opts);
+    const policy = cache ? this.pinningPolicy : new GraphPinningPolicy();
     if (!policy.shouldUsePinnedValue(planNode)) return undefined;
 
-    const service = this.createPinningService(frame);
-    const depFingerprints = this.computeDependencyFingerprints(
-      frame,
-      plan,
-      planNode.id
-    );
+    const service = this.createPinningService(frame, cache);
+    const depFingerprints =
+      opts.nativeFeatures?.pinning.fingerprints === false
+        ? {}
+        : this.computeDependencyFingerprints(frame, plan, planNode.id, cache);
     return service.readPinnedValue(
       plan.workflowId,
       planNode,
@@ -1218,15 +1537,24 @@ export class LocalGraphExecutionBackend
   /**
    * Recursively computes fingerprints for all upstream dependencies of a node
    * using the results already accumulated in the frame.
+   *
+   * @param {GraphExecutionFrame} frame - The run frame holding accumulated node results.
+   * @param {GraphExecutionPlan} plan - The run's execution plan.
+   * @param {string} nodeId - The node whose upstream dependency fingerprints to compute.
+   * @param {boolean} [cache=true] - Whether to reuse the shared pinning collaborators (`DCFG-16`).
+   * @returns {Record<string, string>} Dependency node ids mapped to their fingerprints.
    */
   private computeDependencyFingerprints(
     frame: GraphExecutionFrame,
     plan: GraphExecutionPlan,
-    nodeId: string
+    nodeId: string,
+    cache = true
   ): Record<string, string> {
-    const service = this.createPinningService(frame);
-    const depResolver = new GraphPinningDependencyResolver();
-    const deps = depResolver.getDependencies(plan, nodeId);
+    const service = this.createPinningService(frame, cache);
+    const resolver = cache
+      ? this.pinningDependencyResolver
+      : new GraphPinningDependencyResolver();
+    const deps = resolver.getDependencies(plan, nodeId);
     const fingerprints: Record<string, string> = {};
     for (const dep of deps) {
       const node = plan.nodes.find((n) => n.id === dep);
@@ -1236,7 +1564,8 @@ export class LocalGraphExecutionBackend
         const nestedDeps = this.computeDependencyFingerprints(
           frame,
           plan,
-          dep
+          dep,
+          cache
         );
         fingerprints[dep] = service.computeFingerprint(
           plan.workflowId,
@@ -1267,11 +1596,13 @@ export class LocalGraphExecutionBackend
     plan: GraphExecutionPlan,
     planNode: GraphExecutionPlanNode,
     outputs: GraphExecutionValues,
+    opts: GraphExecutionOptions,
     emitFn: (event: Partial<GraphExecutionEvent>) => Promise<void>
   ): void {
-    const outgoing = (plan.outgoingByNode.get(planNode.id) ?? []).filter(
-      (edge) => edge.type === "data"
-    );
+    const outgoing =
+      this.planEdgeIndex(plan, this.planCacheEnabled(opts)).outgoingData.get(
+        planNode.id
+      ) ?? [];
     for (const edge of outgoing) {
       if (!Object.prototype.hasOwnProperty.call(outputs, edge.sourcePort)) {
         // The source node did not emit this output port: the edge's branch
@@ -1376,16 +1707,25 @@ export class LocalGraphExecutionBackend
   /**
    * Creates a {@link GraphPinningService} backed by the run's value store
    * adapter.
+   *
+   * @param {GraphExecutionFrame} frame - The run frame supplying the value store adapter.
+   * @param {boolean} [cache=true] - Whether to reuse the shared stateless policy/dependency collaborators (`DCFG-16`).
+   * @returns {GraphPinningService} The pinning service bound to this run's store.
    */
   private createPinningService(
-    frame: GraphExecutionFrame
+    frame: GraphExecutionFrame,
+    cache = true
   ): GraphPinningService {
     const adapter = frame.valueStore.getAdapter() ?? this.valueAdapter;
     const store = createGraphValueRepository(adapter);
+    const policy = cache ? this.pinningPolicy : new GraphPinningPolicy();
+    const resolver = cache
+      ? this.pinningDependencyResolver
+      : new GraphPinningDependencyResolver();
     return new GraphPinningService(
       store,
-      new GraphPinningPolicy(),
-      new GraphPinningDependencyResolver(),
+      policy,
+      resolver,
       this.engine?.binaryStore
     );
   }
@@ -1413,14 +1753,72 @@ export class LocalGraphExecutionBackend
   }
 
   /**
-   * Converts an error into a serialized payload.
+   * @description Persists a completed node's outputs when its pinning strategy is `automatic` (`DCFG-10`).
+   * @summary `native.pinning.writes: "off"` suppresses the write; the default `auto` honours the node's pin
+   * strategy. Pin failures never fail the node execution.
+   * @param {GraphExecutionFrame} frame - The run frame holding the value store and node results.
+   * @param {GraphExecutionPlan} plan - The run's execution plan.
+   * @param {GraphExecutionPlanNode} planNode - The node that just completed.
+   * @param {GraphExecutionOptions} opts - The effective run options and native features.
+   * @returns {Promise<void>} Resolves after the best-effort pin write.
    */
-  private toErrorPayload(error: unknown): GraphExecutionErrorPayload {
+  private async maybeAutoPin(
+    frame: GraphExecutionFrame,
+    plan: GraphExecutionPlan,
+    planNode: GraphExecutionPlanNode,
+    opts: GraphExecutionOptions
+  ): Promise<void> {
+    if (!this.features.pinning) return;
+    if (opts.nativeFeatures?.pinning.writes === "off") return;
+    const cache = this.planCacheEnabled(opts);
+    const policy = cache ? this.pinningPolicy : new GraphPinningPolicy();
+    if (!policy.shouldAutoPin(planNode)) return;
+    try {
+      const service = this.createPinningService(frame, cache);
+      const result: GraphExecutionResult = {
+        runId: frame.runId,
+        workflowId: plan.workflowId,
+        status: GraphExecutionStatus.RUNNING,
+        document: plan.resolved.document,
+        inputs: {},
+        outputs: {},
+        nodeResults: Object.fromEntries(frame.nodeResults),
+        events: [],
+        startedAt: frame.startedAt,
+        finishedAt: new Date(),
+        metadata: opts.metadata,
+      };
+      await service.pinNode({
+        document: plan.resolved.document,
+        plan,
+        result,
+        nodeId: planNode.id,
+        includeDependencies:
+          policy.getPinningMetadata(planNode).includeDependencies,
+      });
+    } catch {
+      // Auto-pin is a cache/durability optimization: a failed pin must not
+      // fail the node or the run.
+    }
+  }
+
+  /**
+   * @description Converts an error into a serialized payload.
+   * @summary Includes the stack unless `native.errorPayload.stack` is `false`.
+   * @param {unknown} error - The thrown value to serialize.
+   * @param {GraphExecutionOptions["nativeFeatures"]} [native] - The resolved native feature set, when any.
+   * @returns {GraphExecutionErrorPayload} The serialized error payload.
+   */
+  private toErrorPayload(
+    error: unknown,
+    native?: GraphExecutionOptions["nativeFeatures"]
+  ): GraphExecutionErrorPayload {
     if (error instanceof Error) {
+      const includeStack = native?.errorPayload.stack !== false;
       return {
         name: error.name,
         message: error.message,
-        stack: error.stack,
+        ...(includeStack ? { stack: error.stack } : {}),
         code:
           (error as any).graphCode ??
           (typeof (error as any).code === "number"

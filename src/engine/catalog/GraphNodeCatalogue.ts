@@ -218,6 +218,13 @@ export class GraphNodeCatalogue extends Service {
   private readonly entries = new Map<string, GraphCatalogueEntry>();
   private readonly resolver = new GraphNodeManifestResolver();
   /**
+   * Monotonic revision bumped on every registration change (register,
+   * registerExecutor, unregister). Consumers that cache anything derived from
+   * the catalogue (e.g. the engine's per-document execution preparation) use
+   * this to invalidate without guessing.
+   */
+  private _revision = 0;
+  /**
    * Fallback context used only when a caller supplies none. Production callers
    * (engine, validators, controllers, boot factories) always thread the single
    * run/boot context; direct catalogue use (e.g. boot-time registration) falls
@@ -297,7 +304,13 @@ export class GraphNodeCatalogue extends Service {
       methods,
       placeholderManifest: false,
     });
+    this._revision += 1;
     return this;
+  }
+
+  /** Monotonic revision of this catalogue's registrations. */
+  get revision(): number {
+    return this._revision;
   }
 
   /**
@@ -326,6 +339,7 @@ export class GraphNodeCatalogue extends Service {
     const existing = this.entries.get(kind);
     if (existing) {
       existing.registration = { ...existing.registration, executor };
+      this._revision += 1;
       return this;
     }
     const manifest: GraphNodeManifest = {
@@ -347,6 +361,7 @@ export class GraphNodeCatalogue extends Service {
       methods: new GraphNodeMethodRegistry(kind, [], {}),
       placeholderManifest: true,
     });
+    this._revision += 1;
     return this;
   }
 
@@ -355,6 +370,7 @@ export class GraphNodeCatalogue extends Service {
     const { log } = this.logCtx(this.withContext(args), "unregister").for(this.unregister);
     log.debug(`Unregistering graph node kind '${kind}'`);
     this.entries.delete(kind);
+    this._revision += 1;
     return this;
   }
 

@@ -38,6 +38,7 @@ import type {
   GraphWorkflowPortInstance,
   GraphWorkflowSettings,
 } from "./GraphWorkflowDocument";
+import type { GraphExecutionDocumentRecord } from "../execution";
 import { isGraphValueSchema } from "../catalog/GraphValueSchema";
 
 /** A workflow boundary port accepted by {@link GraphWorkflowDocumentBuilder}. */
@@ -251,6 +252,39 @@ export class GraphWorkflowDocumentBuilder {
   setSettings(settings?: GraphWorkflowSettings): this {
     this.document.settings = settings;
     return this;
+  }
+
+  /**
+   * @description Sets (or clears) the document's `settings.execution` selection record.
+   * @summary The record is JSON-safe: literal values or a `{ "$resolver": "<ref>" }` reference plus an
+   * optional literal snapshot — never a function or code string. Passing `undefined` removes the key.
+   * @param {GraphExecutionDocumentRecord} [execution] - The execution selection record, or `undefined` to clear it.
+   * @returns {GraphWorkflowDocumentBuilder} This builder for chaining.
+   */
+  setExecution(execution?: GraphExecutionDocumentRecord): this {
+    if (execution === undefined) {
+      if (this.document.settings) {
+        const rest: GraphWorkflowSettings = { ...this.document.settings };
+        delete rest["execution"];
+        this.document.settings = Object.keys(rest).length ? rest : undefined;
+      }
+      return this;
+    }
+    this.document.settings = {
+      ...(this.document.settings ?? {}),
+      execution: execution as unknown as GraphJsonValue,
+    };
+    return this;
+  }
+
+  /**
+   * @description Returns the document's current `settings.execution` record.
+   * @returns {GraphExecutionDocumentRecord | undefined} The execution selection record, or `undefined` when unset.
+   */
+  getExecution(): GraphExecutionDocumentRecord | undefined {
+    return this.document.settings?.["execution"] as
+      | GraphExecutionDocumentRecord
+      | undefined;
   }
 
   /** Sets (or clears) the document's metadata bag. */

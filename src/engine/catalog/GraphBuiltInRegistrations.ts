@@ -119,6 +119,10 @@ export function wiredGraphNodeConfiguration(
   const node = context?.node;
   const manifest = context?.manifest;
   if (!node || !manifest) return {};
+  const declaredInputs = manifest.inputs ?? [];
+  // Most node kinds expose no configurable port. Skip the document-wide edge
+  // scan entirely for them instead of walking every edge per node execution.
+  if (!declaredInputs.some((port) => port.configurable === true)) return {};
   const bound = new Set<string>(Object.keys(node.inputBindings ?? {}));
   for (const edge of context.document?.edges ?? []) {
     if (edge.type !== "data") continue;
@@ -126,7 +130,7 @@ export function wiredGraphNodeConfiguration(
     bound.add(edge.target.port);
   }
   const wired: Record<string, unknown> = {};
-  for (const port of manifest.inputs ?? []) {
+  for (const port of declaredInputs) {
     if (port.configurable !== true || !bound.has(port.id)) continue;
     const value = inputs[port.id];
     if (value !== undefined) {

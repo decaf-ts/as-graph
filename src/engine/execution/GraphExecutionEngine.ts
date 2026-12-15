@@ -36,6 +36,7 @@ import {
   GRAPH_MAX_LOOP_ITERATIONS,
   GRAPH_MAX_SUB_WORKFLOW_DEPTH,
   GRAPH_LOCAL_UNSUPPORTED_NODE_KIND,
+  GRAPH_LOCAL_EXECUTION_BACKEND,
 } from "../constants";
 import {
   GraphExecutionEventType,
@@ -84,6 +85,7 @@ import { GraphPinningService } from "../pinning/GraphPinningService";
 import { GraphPinningPolicy } from "../pinning/GraphPinningPolicy";
 import { GraphPinningDependencyResolver } from "../pinning/GraphPinningDependencyResolver";
 import { GraphExecutionFrame } from "./GraphExecutionFrame";
+import { graphRunDocumentFingerprint } from "../runs/GraphRunFingerprint";
 import { GraphWebhookResponseRegistry } from "./GraphWebhookResponseRegistry";
 import {
   createGraphDataTableRepository,
@@ -106,6 +108,15 @@ import {
 import { detectGraphCodeModeBlockingSurfaces } from "./GraphCodeMode";
 import { GraphExecutionBackendRegistry } from "./GraphExecutionBackendRegistry";
 import { LocalGraphExecutionBackend } from "./LocalGraphExecutionBackend";
+import {
+  resolveGraphExecution,
+  type GraphExecutionSelection,
+} from "./GraphExecutionResolver";
+import { GraphDriverRouter } from "./GraphDriverRouter";
+import type {
+  GraphConfiguredDriverId,
+  GraphNativeDriverFeatures,
+} from "../../shared/graph";
 import {
   GraphAuthValidator,
   graphAuthDataOf,
@@ -182,6 +193,26 @@ export function stripFacadeOwnedBackendConfig(
   return sanitized;
 }
 
+/** Built-in driver ids treated as "known" even when the deployment has not registered them. */
+const GRAPH_BUILT_IN_DRIVER_IDS: readonly string[] = ["local", "mastra", "dagster"];
+
+/**
+ * @description Resolves the driver id a backend instance is registered under.
+ * @summary Checks the global backend registry first and falls back to the supplied default id.
+ * @param {GraphExecutionBackend} backend - The backend instance to identify.
+ * @param {string} [fallback] - The driver id to use when the backend is not registered globally.
+ * @returns {string | undefined} The resolved driver id, or the fallback when none applies.
+ */
+function graphDriverIdOfBackend(
+  backend: GraphExecutionBackend,
+  fallback?: string
+): string | undefined {
+  for (const entry of GraphExecutionBackendRegistry.list()) {
+    if (entry.backend === backend) return entry.flavour;
+  }
+  return fallback;
+}
+
 /**
  * Configuration for the {@link GraphExecutionEngine}.
  */
@@ -218,6 +249,27 @@ export interface GraphExecutionEngineConfig {
    * observer dispatch for every backend.
    */
   backend?: GraphExecutionBackend;
+  /**
+   * Every enabled execution driver the host registered (SAA-4579). When the host
+   * supplies more than one, a workflow's `@driver`/`@config` selection at run
+   * admission routes to the matching backend. When omitted, only `backend` (and
+   * the global registry) is routable, preserving the single-backend behaviour.
+   */
+  drivers?: readonly GraphExecutionBackend[];
+  /**
+   * The deployment default driver id (`GRAPH_BACKEND_ENGINE`). Defaults to the
+   * registry's current flavour, or `local`.
+   */
+  defaultEngineId?: GraphConfiguredDriverId;
+  /**
+   * Driver ids this deployment recognises but may not have registered (for
+   * example a driver that can be enabled later). A requested id outside this set
+   * fails with `GRAPH_DRIVER_UNKNOWN`; an in-set but unregistered id fails with
+   * `GRAPH_DRIVER_UNAVAILABLE`.
+   */
+  knownDriverIds?: readonly string[];
+  /** Timeout, in milliseconds, for one resolver evaluation (default 100). */
+  executionResolverTimeoutMs?: number;
   /**
    * Workflow catalogue port used by the default {@link LocalGraphExecutionBackend}
    * to back the engine-agnostic `listWorkflows`/`getWorkflow` seam. Hosts pass
@@ -289,6 +341,12 @@ export interface GraphExecutionEngineClient {
   planner: GraphExecutionPlanner;
   /** Pluggable execution backend (local by default). */
   backend: GraphExecutionBackend;
+  /** Every enabled driver keyed by driver id, for admission routing. */
+  drivers: ReadonlyMap<string, GraphExecutionBackend>;
+  /** The deployment default driver id. */
+  defaultEngineId: string;
+  /** Admission-time driver router. */
+  driverRouter: GraphDriverRouter;
   /** Decaf adapter backing cached/pinned value persistence. */
   valueAdapter: Adapter<any, any, any, any>;
   /** Engine event emitter. */
@@ -378,11 +436,45 @@ export class GraphExecutionEngine
     }
     this.binaryStoreConfig = config.binaryStore;
     this.resolvedBinaryStore = undefined;
+
+    // Build the routable driver set: every globally registered backend, the
+    // default backend under its inferred id, and any host-supplied `drivers`.
+    const driverBackends = new Map<string, GraphExecutionBackend>();
+    for (const entry of GraphExecutionBackendRegistry.list()) {
+      driverBackends.set(entry.flavour, entry.backend);
+    }
+    const defaultEngineId =
+      config.defaultEngineId ??
+      graphDriverIdOfBackend(
+        backend,
+        config.defaultEngineId ?? GraphExecutionBackendRegistry.currentFlavour
+      ) ??
+      GRAPH_LOCAL_EXECUTION_BACKEND;
+    driverBackends.set(defaultEngineId, backend);
+    for (const driver of config.drivers ?? []) {
+      const flavour = graphDriverIdOfBackend(driver, undefined);
+      if (flavour) driverBackends.set(flavour, driver);
+    }
+    const knownDriverIds = new Set<string>([
+      ...GRAPH_BUILT_IN_DRIVER_IDS,
+      ...driverBackends.keys(),
+      ...(config.knownDriverIds ?? []),
+    ]);
+    const driverRouter = new GraphDriverRouter({
+      backends: driverBackends,
+      defaultBackend: backend,
+      defaultEngineId,
+      knownDriverIds,
+    });
+
     const client: GraphExecutionEngineClient = {
       registry: config.registry,
       catalogue,
       planner: config.planner ?? new GraphExecutionPlanner(),
       backend,
+      drivers: driverBackends,
+      defaultEngineId,
+      driverRouter,
       valueAdapter,
       eventEmitter: config.eventEmitter ?? new GraphExecutionEventEmitter(),
       documentValidator:
@@ -412,12 +504,25 @@ export class GraphExecutionEngine
     // The general catalogue deliberately omits Mastra declarations; the Mastra
     // backend contributes them through its own registration hook, so the
     // engine facade never imports the Mastra node surface itself.
-    for (const registration of backend.nodeRegistrations?.() ?? []) {
-      catalogue.register(registration, { replace: true });
+    const routableDrivers = new Set<GraphExecutionBackend>([
+      backend,
+      ...(config.drivers ?? []),
+    ]);
+    const multiDriver = routableDrivers.size > 1;
+    // Register every routable driver's kinds into the shared catalogue. With a
+    // single backend the historical behaviour is preserved (its unsupported
+    // kinds are removed); with multiple drivers the catalogue is the union and
+    // the admission router gates per selected backend instead, so one driver's
+    // registrations never make an ineligible document pass.
+    for (const driver of routableDrivers) {
+      for (const registration of driver.nodeRegistrations?.() ?? []) {
+        catalogue.register(registration, { replace: true });
+      }
     }
-    // Kinds the backend cannot run are not part of its catalogue at all.
-    for (const kind of backend.unsupportedNodeKinds?.() ?? []) {
-      if (catalogue.has(kind)) catalogue.unregister(kind);
+    if (!multiDriver) {
+      for (const kind of backend.unsupportedNodeKinds?.() ?? []) {
+        if (catalogue.has(kind)) catalogue.unregister(kind);
+      }
     }
 
     this._config = config;
@@ -458,6 +563,24 @@ export class GraphExecutionEngine
         : {}),
       engine: this,
     });
+    // Initialize every additional routable driver with the same facade-owned
+    // collaborators so an admission-routed run finds a ready backend.
+    for (const driver of config.drivers ?? []) {
+      if (driver === backend) continue;
+      const driverHostConfig = stripFacadeOwnedBackendConfig(
+        driver.config,
+        facadeSetKeys
+      );
+      await driver.initialize({
+        ...driverHostConfig,
+        valueAdapter,
+        ...(config.codeSandboxEvaluator
+          ? { codeSandboxEvaluator: config.codeSandboxEvaluator }
+          : {}),
+        ...(config.workflowStore ? { workflowStore: config.workflowStore } : {}),
+        engine: this,
+      });
+    }
     if (config.seedWorkflows && config.seedWorkflows.length > 0) {
       const seed = backend.seedWorkflows;
       if (typeof seed !== "function") {
@@ -540,12 +663,43 @@ export class GraphExecutionEngine
   private dataTableRepository?: GraphDataTableRepository;
   /** Registry instance backing {@linkcode GraphExecutionEngine.webhookResponses}. */
   private readonly webhookResponseRegistry = new GraphWebhookResponseRegistry();
+  /**
+   * Per-document execution preparation cache (validation result + plan), keyed
+   * by the exact document object the caller submitted. It is content-checked
+   * on every use with a stable fingerprint, so mutating the object between runs
+   * invalidates it, and catalogue revisions invalidate it when a node kind,
+   * manifest, or executor changes. Using object identity keeps the cached plan
+   * bound to the same document instance, so `context.document` identity is
+   * preserved. Skipped entirely when a `credentialAuthorizer` hook is
+   * configured, because that hook must be consulted on every run.
+   */
+  private readonly preparationCache = new WeakMap<
+    GraphWorkflowDocument,
+    {
+      fingerprint: string;
+      catalogueRevision: number;
+      plan: GraphExecutionPlan;
+    }
+  >();
   /** Sub-workflow depth of each in-flight run, used by the depth guard. */
   private readonly runSubWorkflowDepth = new Map<string, number>();
   /** Root run id of each in-flight run, used by the child-run budget. */
   private readonly runRootId = new Map<string, string>();
   /** Sub-workflow child-run count per root run. */
   private readonly rootChildRunCounts = new Map<string, number>();
+  /** Resolved execution selection of each in-flight run, for loop-body inheritance. */
+  private readonly runExecutions = new Map<
+    string,
+    {
+      selection?: GraphExecutionSelection;
+      requestedEngineId: GraphConfiguredDriverId;
+      effectiveEngineId: GraphConfiguredDriverId;
+      source: GraphExecutionSelection["source"];
+      fallbackUsed: boolean;
+      nativeFeatures?: GraphNativeDriverFeatures;
+      concurrency?: number;
+    }
+  >();
 
   /**
    * Cross-run data-table persistence for the `core.data.dataTable` kind.
@@ -696,11 +850,89 @@ export class GraphExecutionEngine
     // receives the authoritative run id.
     opts.runId = runId;
     const path = opts.path ?? [];
-    // Engine-requirement gate: the local engine never resolves or runs a
+
+    // ------------------------------------------------------------------
+    // Admission: resolve the per-workflow driver exactly once, before the run
+    // starts, then route to the selected registered backend. A workflow with no
+    // execution selection keeps using the deployment default backend unchanged.
+    // ------------------------------------------------------------------
+    const requestedOverride = options.driver;
+    const parentExecution =
+      options.inheritParentExecution === true && opts.parentRunId
+        ? this.runExecutions.get(opts.parentRunId)
+        : undefined;
+    const inheritedExecution = parentExecution !== undefined;
+    const hasExecutionSelection =
+      document.settings?.["execution"] !== undefined ||
+      requestedOverride !== undefined;
+    let executionSelection: GraphExecutionSelection | undefined;
+    let selectedBackend = this.client.backend;
+    let effectiveEngineId = this.client.defaultEngineId;
+    let requestedEngineId = this.client.defaultEngineId;
+    let driverFallbackUsed = false;
+    let driverSource: GraphExecutionSelection["source"] = "deployment";
+    if (parentExecution) {
+      executionSelection = parentExecution.selection;
+      const routing = this.client.driverRouter.route(
+        document,
+        executionSelection
+      );
+      selectedBackend = routing.backend;
+      effectiveEngineId = routing.effectiveEngineId;
+      requestedEngineId = routing.requestedEngineId;
+      driverFallbackUsed = routing.fallbackUsed;
+      driverSource = parentExecution.source;
+      opts.nativeFeatures = parentExecution.nativeFeatures;
+      if (
+        parentExecution.concurrency !== undefined &&
+        opts.concurrency === undefined
+      ) {
+        opts.concurrency = parentExecution.concurrency;
+      }
+    } else if (hasExecutionSelection) {
+      executionSelection = await resolveGraphExecution({
+        document,
+        workflowId: document.id || document.name,
+        runId,
+        ...(requestedOverride !== undefined ? { overrideDriver: requestedOverride } : {}),
+        deploymentDefault: this.client.defaultEngineId,
+        env: typeof process !== "undefined" ? process.env : {},
+        ...(this.config?.executionResolverTimeoutMs !== undefined
+          ? { timeoutMs: this.config.executionResolverTimeoutMs }
+          : {}),
+      });
+      const routing = this.client.driverRouter.route(document, executionSelection);
+      selectedBackend = routing.backend;
+      effectiveEngineId = routing.effectiveEngineId;
+      requestedEngineId = routing.requestedEngineId;
+      driverFallbackUsed = routing.fallbackUsed;
+      driverSource = executionSelection.source;
+      opts.nativeFeatures = executionSelection.nativeFeatures;
+      if (executionSelection.concurrency !== undefined && opts.concurrency === undefined) {
+        opts.concurrency = executionSelection.concurrency;
+      }
+    }
+    if (opts.concurrency === undefined) {
+      opts.concurrency =
+        opts.nativeFeatures?.scheduler.concurrency ?? GRAPH_DEFAULT_CONCURRENCY;
+    }
+    // Record the requested/effective driver and source on the run.
+    opts.metadata = {
+      ...(opts.metadata ?? {}),
+      execution: {
+        requestedEngineId,
+        effectiveEngineId,
+        source: driverSource,
+        profile: executionSelection?.profile,
+        fallbackUsed: driverFallbackUsed,
+      },
+    };
+
+    // Engine-requirement gate: the selected local driver never resolves or runs a
     // Mastra-owned kind. Checking the canonical document before catalogue
     // resolution keeps the rejection typed even though the general catalogue
     // deliberately does not carry Mastra node declarations.
-    if (this.client.backend.local) {
+    if (selectedBackend.local) {
       const gated = document.nodes.find((node) =>
         graphNodeRequiresMastraEngine(node.kind)
       );
@@ -718,6 +950,19 @@ export class GraphExecutionEngine
       this.binaryRunIds.set(runId, this.binaryRunIdOf(opts.parentRunId));
     }
     try {
+    this.runExecutions.set(runId, {
+      ...(executionSelection ? { selection: executionSelection } : {}),
+      requestedEngineId,
+      effectiveEngineId,
+      source: driverSource,
+      fallbackUsed: driverFallbackUsed,
+      ...(opts.nativeFeatures
+        ? { nativeFeatures: opts.nativeFeatures }
+        : {}),
+      ...(opts.concurrency !== undefined
+        ? { concurrency: opts.concurrency }
+        : {}),
+    });
     const eventFactory = new GraphExecutionEventFactory();
     const valueStore = createGraphValueRepository(this.valueAdapter);
     valueStore.seedWorkflowInputs(
@@ -735,6 +980,41 @@ export class GraphExecutionEngine
         : {}),
     });
 
+    // Record the admission decision in one event (plus a fallback event and one
+    // ignored-config event per ignored C2 key). Terminal/graph events stay on.
+    // A loop body inherits its parent selection instead of being admitted, so
+    // it emits no admission events of its own.
+    if (!inheritedExecution && hasExecutionSelection) {
+      await sink.emit({
+        type: GraphExecutionEventType.DRIVER_SELECTED,
+        status: GraphExecutionStatus.PLANNING,
+        payload: {
+          requestedEngineId,
+          effectiveEngineId,
+          source: driverSource,
+          ...(executionSelection?.profile
+            ? { profile: executionSelection.profile }
+            : {}),
+        },
+      });
+    }
+    if (!inheritedExecution && driverFallbackUsed) {
+      await sink.emit({
+        type: GraphExecutionEventType.DRIVER_FALLBACK_USED,
+        status: GraphExecutionStatus.PLANNING,
+        payload: { requestedEngineId, effectiveEngineId },
+      });
+    }
+    for (const key of inheritedExecution
+      ? []
+      : executionSelection?.ignoredKeys ?? []) {
+      await sink.emit({
+        type: GraphExecutionEventType.CONFIG_IGNORED,
+        status: GraphExecutionStatus.PLANNING,
+        payload: { key, reason: "unsupported-config-key" },
+      });
+    }
+
     // ------------------------------------------------------------------
     // Validation + resolution (nine-stage gate, §4.8) — internal.
     // ------------------------------------------------------------------
@@ -743,29 +1023,66 @@ export class GraphExecutionEngine
       status: GraphExecutionStatus.PLANNING,
     });
 
-    const validation = await this.documentValidator.validate(document, 0, ctx);
+    // Re-validating and re-planning an unchanged document on every run is the
+    // largest avoidable per-run cost for repeated executions of the same
+    // document object (loop bodies, warm workflows, benchmarks). The cache is
+    // keyed by object identity and re-checked by content fingerprint and
+    // catalogue revision, so a mutation or a registration change invalidates
+    // it. It is disabled when a credential authorizer is configured, because
+    // that hook must run per execution. The validation/planning events are
+    // still emitted on a hit with identical payloads, so the event contract and
+    // run lifecycle are unchanged.
+    const cacheable = !this.config?.credentialAuthorizer;
+    const catalogueRevision = this.client.catalogue.revision;
+    const fingerprint = cacheable
+      ? graphRunDocumentFingerprint(document)
+      : "";
+    const cached = cacheable ? this.preparationCache.get(document) : undefined;
 
-    if (!validation.valid || !validation.resolved) {
+    let plan: GraphExecutionPlan;
+    if (
+      cached &&
+      cached.catalogueRevision === catalogueRevision &&
+      cached.fingerprint === fingerprint
+    ) {
+      plan = cached.plan;
       await sink.emit({
-        type: GraphExecutionEventType.VALIDATION_FAILED,
-        status: GraphExecutionStatus.FAILED,
-        payload: { issues: validation.issues },
+        type: GraphExecutionEventType.VALIDATION_COMPLETED,
+        status: GraphExecutionStatus.PLANNING,
+        payload: { issues: 0 },
       });
-      throw new GraphDocumentValidationError(
-        `Graph workflow document '${document.id}' failed validation with ${validation.issues.length} issue(s)`,
-        validation.issues
-      );
+    } else {
+      const validation = await this.documentValidator.validate(document, 0, ctx);
+
+      if (!validation.valid || !validation.resolved) {
+        await sink.emit({
+          type: GraphExecutionEventType.VALIDATION_FAILED,
+          status: GraphExecutionStatus.FAILED,
+          payload: { issues: validation.issues },
+        });
+        throw new GraphDocumentValidationError(
+          `Graph workflow document '${document.id}' failed validation with ${validation.issues.length} issue(s)`,
+          validation.issues
+        );
+      }
+
+      await sink.emit({
+        type: GraphExecutionEventType.VALIDATION_COMPLETED,
+        status: GraphExecutionStatus.PLANNING,
+        payload: { issues: validation.issues.length },
+      });
+
+      plan = await this.planner.plan(validation.resolved);
+      if (cacheable) {
+        this.preparationCache.set(document, {
+          fingerprint,
+          catalogueRevision,
+          plan,
+        });
+      }
     }
 
-    await sink.emit({
-      type: GraphExecutionEventType.VALIDATION_COMPLETED,
-      status: GraphExecutionStatus.PLANNING,
-      payload: { issues: validation.issues.length },
-    });
-
     this.assertNotAborted(opts);
-
-    const plan = await this.planner.plan(validation.resolved);
 
     // Authorize the full workflow AND every planned node against the
     // authenticated principal before any node executes. A workflow/node that
@@ -782,7 +1099,7 @@ export class GraphExecutionEngine
     // surfaces when it declares `codeMode: "hostSide"` AND the facade has a
     // configured sandbox evaluator; otherwise the run is rejected here, before
     // any remote launch.
-    this.assertCodeModeSupported(document);
+    this.assertCodeModeSupported(document, selectedBackend);
 
     const frame = new GraphExecutionFrame(
       runId,
@@ -812,13 +1129,14 @@ export class GraphExecutionEngine
       payload: { layers: plan.layers.length, nodes: plan.nodes.length },
     });
 
-    return await this.client.backend.execute(
+    return await selectedBackend.execute(
       { document, plan, inputs, options: opts, events: sink },
       ...args
     );
     } finally {
       this.releaseExecutionBudget(runId);
       this.binaryRunIds.delete(runId);
+      this.runExecutions.delete(runId);
     }
   }
 
@@ -1192,26 +1510,32 @@ export class GraphExecutionEngine
    *
    * Local backends are not gated: their code-mode surfaces fail naturally
    * through the existing per-surface `GRAPH_CODE_SANDBOX_NOT_CONFIGURED` path.
+   *
+   * @param {GraphWorkflowDocument} document - The canonical document being admitted.
+   * @param {GraphExecutionBackend} backend - The backend selected by admission routing (which may differ from the deployment default).
+   * @returns {void}
    */
   private assertCodeModeSupported(
-    document: GraphWorkflowDocument
+    document: GraphWorkflowDocument,
+    backend: GraphExecutionBackend
   ): void {
-    const backend = this.client.backend;
     if (backend.local) return;
     const surfaces = detectGraphCodeModeBlockingSurfaces(document);
     if (surfaces.length === 0) return;
+    const backendName =
+      backend.constructor?.name ?? "GraphExecutionBackend";
     if (backend.codeMode === "unsupported") {
       throw new GraphExecutionError(
-        `Graph execution backend '${this.backendName}' does not support code-mode workflows`,
+        `Graph execution backend '${backendName}' does not support code-mode workflows`,
         "GRAPH_CODE_MODE_UNSUPPORTED_BACKEND",
-        { backend: this.backendName, surfaces }
+        { backend: backendName, surfaces }
       );
     }
     if (!this.codeSandboxEvaluator) {
       throw new GraphExecutionError(
         "Code-mode workflows require a CodeSandboxEvaluator to be registered in GraphExecutionEngineConfig.codeSandboxEvaluator",
         "GRAPH_CODE_SANDBOX_NOT_CONFIGURED",
-        { backend: this.backendName, surfaces }
+        { backend: backendName, surfaces }
       );
     }
   }
@@ -1419,7 +1743,6 @@ export class GraphExecutionEngine
     options: GraphExecutionOptions
   ): GraphExecutionOptions {
     return {
-      concurrency: GRAPH_DEFAULT_CONCURRENCY,
       failFast: true,
       validateInputs: true,
       validateOutputs: true,
