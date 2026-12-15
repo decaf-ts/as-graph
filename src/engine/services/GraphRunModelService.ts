@@ -31,7 +31,7 @@ export class GraphRunModelService extends ModelService<GraphRunModel>
   /**
    * Upserts a run row: updates the JSON-safe columns when a row for
    * `run.runId` already exists, otherwise creates a new row from the
-   * engine-side run shape.
+   * engine-side run shape. Both paths persist `effectiveEngineId` when present.
    *
    * @param {GraphRun} run - Engine-side run to persist.
    * @param args - An optional decaf `Context` forwarded to the model service.
@@ -56,6 +56,7 @@ export class GraphRunModelService extends ModelService<GraphRunModel>
       existing.owner = model.owner;
       existing.status = model.status;
       existing.documentFingerprint = model.documentFingerprint;
+      existing.effectiveEngineId = model.effectiveEngineId;
       existing.result = model.result;
       existing.error = model.error;
       existing.startedAt = model.startedAt;

@@ -26,6 +26,13 @@
  * — so the mastra-official `@mastra/observability` registry and
  * `@mastra/langfuse` exporter are wrapped directly instead of reimplementing
  * an OTel exporter inside decaf.
+ *
+ * Per-run observability selection is carried through Mastra's `RequestContext`
+ * under {@link MASTRA_OBSERVABILITY_SELECTION_KEY}: the registry's
+ * `configSelector` routes a run whose selection evaluates to disabled to
+ * {@link MASTRA_OBSERVABILITY_DISABLED_INSTANCE} (never-sampling, no
+ * exporters), while a missing or enabled selector keeps the existing default
+ * behaviour unchanged.
  */
 import { Logging } from "@decaf-ts/logging";
 import type { Logger } from "@decaf-ts/logging";
@@ -37,6 +44,7 @@ import { LangfuseExporter } from "@mastra/langfuse";
 import {
   DefaultObservabilityInstance,
   Observability,
+  SamplingStrategyType,
 } from "@mastra/observability";
 import {
   MASTRA_DEFAULT_LANGFUSE_ENDPOINT,
@@ -54,6 +62,47 @@ export const GRAPH_MASTRA_OBSERVABILITY_RUNTIME_METHOD = "registerExporter";
 /** Canonical attribute key the compiler stamps onto every translated mastra
  * step so exported spans carry the OUR-node origin. */
 export const MASTRA_DECAF_NODE_ORIGIN_KEY = "decafNode";
+
+/**
+ * RequestContext key carrying the per-run observability decision (boolean)
+ * evaluated from the run's resolved observability selection.
+ */
+export const MASTRA_OBSERVABILITY_SELECTION_KEY = "decafObservabilityEnabled";
+
+/**
+ * Registry config name for the disabled observability instance: never
+ * samples and registers no exporters. Selected per run when
+ * {@link mastraObservabilityEnabledOf} returns `false`.
+ */
+export const MASTRA_OBSERVABILITY_DISABLED_INSTANCE = "decaf-observability-disabled";
+
+/**
+ * Reads the per-run observability decision from a Mastra `RequestContext`.
+ *
+ * @description Accepts the context surface passed to the observability
+ * registry's `configSelector`, reading
+ * {@link MASTRA_OBSERVABILITY_SELECTION_KEY} through `getRaw` or `get`.
+ * @param {unknown} requestContext - The Mastra request context, when present.
+ * @returns {boolean | undefined} `true`/`false` when the context carries a
+ * boolean decision, or `undefined` when absent or non-boolean (which preserves
+ * the default observability behaviour).
+ */
+export function mastraObservabilityEnabledOf(
+  requestContext: unknown
+): boolean | undefined {
+  if (!requestContext || typeof requestContext !== "object") return undefined;
+  const candidate = requestContext as {
+    getRaw?: (key: string) => unknown;
+    get?: (key: string) => unknown;
+  };
+  const value =
+    typeof candidate.getRaw === "function"
+      ? candidate.getRaw(MASTRA_OBSERVABILITY_SELECTION_KEY)
+      : typeof candidate.get === "function"
+        ? candidate.get(MASTRA_OBSERVABILITY_SELECTION_KEY)
+        : undefined;
+  return typeof value === "boolean" ? value : undefined;
+}
 
 /** Resolved mastra observability configuration (SAA-836 O1). */
 export interface MastraObservabilityConfig {
@@ -355,6 +404,14 @@ export interface MastraObservabilityHandle {
  * OUR-node isolation exporter is registered alongside it so OUR nodes stay
  * isolatable in OUR observability layer.
  *
+ * The observability registry is configured with
+ * {@link MASTRA_OBSERVABILITY_DISABLED_INSTANCE} (sampling `NEVER`, no
+ * exporters) and a `configSelector` that picks it when the run's Mastra
+ * `RequestContext` carries `false` under
+ * {@link MASTRA_OBSERVABILITY_SELECTION_KEY}. Flows without a selection
+ * (the selector yields `undefined`) keep the existing default instance
+ * behaviour.
+ *
  * @param runtime - The wired mastra runtime (a real `@mastra/core` `Mastra`).
  * @param env - The runtime environment bag the credentials are read from;
  *   defaults to `process.env`.
@@ -390,13 +447,32 @@ export async function wireMastraObservability(
     baseUrl: config.langfuse.endpoint,
     ...(config.environment ? { environment: config.environment } : {}),
   });
-  const registry = new Observability({
-    configs: {},
-  });
   const instance = new DefaultObservabilityInstance({
     name: "default",
     serviceName: config.serviceName,
     exporters: [],
+  });
+  const disabledInstance = new DefaultObservabilityInstance({
+    name: MASTRA_OBSERVABILITY_DISABLED_INSTANCE,
+    serviceName: config.serviceName,
+    sampling: { type: SamplingStrategyType.NEVER },
+    exporters: [],
+  });
+  // Pre-instantiated instances bypass `observabilityConfigValueSchema`'s
+  // "exporter or bridge required" check (which rejects the disabled
+  // never-sampling config), and registering the default instance first makes
+  // it the registry default while living under a non-`"default"` alias so
+  // Mastra's real `registerExporter` bootstrap can still register `"default"`.
+  const defaultInstanceAlias = "decaf-observability-default";
+  const registry = new Observability({
+    configs: {
+      [defaultInstanceAlias]: instance,
+      [MASTRA_OBSERVABILITY_DISABLED_INSTANCE]: disabledInstance,
+    },
+    configSelector: (options) =>
+      mastraObservabilityEnabledOf(options.requestContext) === false
+        ? MASTRA_OBSERVABILITY_DISABLED_INSTANCE
+        : undefined,
   });
   // Bootstrap the real entrypoint over the runtime's no-op default, then add
   // both exporters to the resulting default instance. The first call

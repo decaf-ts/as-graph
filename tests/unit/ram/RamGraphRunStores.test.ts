@@ -62,13 +62,18 @@ describe("RamGraphRunStore (adapter-backed)", () => {
     const adapter = await makeAdapter();
     const store = new RamGraphRunStore(adapter as never);
     await store.saveRun(
-      makeRun("r1", { status: "succeeded", documentFingerprint: "fp-1" })
+      makeRun("r1", {
+        status: "succeeded",
+        documentFingerprint: "fp-1",
+        effectiveEngineId: "local",
+      })
     );
     const read = await store.readRun("r1");
     expect(read?.runId).toBe("r1");
     expect(read?.status).toBe("succeeded");
     expect(read?.ownerUser).toBe("alice");
     expect(read?.documentFingerprint).toBe("fp-1");
+    expect(read?.effectiveEngineId).toBe("local");
   });
 
   it("updates an existing run without rewriting the immutable createdAt column", async () => {

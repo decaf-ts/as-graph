@@ -20,6 +20,7 @@ import type {
   GraphNativeDriverFeaturesInput,
   GraphNativeProfile,
   GraphObservabilityLevel,
+  GraphObservabilitySelection,
 } from "../../shared/graph";
 import {
   GRAPH_DRIVER_AUTO,
@@ -28,9 +29,12 @@ import {
   GraphExecutionResolverRegistry,
   assertSafeGraphExecutionKeys,
   isGraphNativeFeatureBag,
+  isGraphWorkflowDocumentShape,
   mergeGraphNativeFeatures,
 } from "../../shared/graph";
 import { GraphExecutionError } from "../errors";
+import { DEFAULT_PINNING_METADATA } from "../pinning/GraphPinningMetadata";
+import { graphNodeConfig } from "../../node/base";
 
 /**
  * @description Default timeout, in milliseconds, applied to a single resolver evaluation.
@@ -64,7 +68,15 @@ export interface ResolveGraphExecutionInput {
   knownDrivers?: ReadonlySet<string>;
 }
 
-/** The resolved execution selection recorded on a run. */
+/**
+ * @description The resolved execution selection recorded on a run.
+ * @summary Produced once at admission by {@link resolveGraphExecution}; carries
+ * the requested driver, source, fallback policy, resolved native profile and
+ * feature set, and the resolved observability/sample-rate/replay/cache-ledger/
+ * pinning/concurrency selectors. The engine propagates the applied selectors to
+ * the selected backend and records them on the run.
+ * @interface GraphExecutionSelection
+ */
 export interface GraphExecutionSelection {
   /** Requested driver id after `auto` expansion (never `auto`). */
   requestedEngineId: GraphConfiguredDriverId;
@@ -76,13 +88,19 @@ export interface GraphExecutionSelection {
   profile: GraphNativeProfile;
   /** The fully-resolved native feature set. */
   nativeFeatures: GraphNativeDriverFeatures;
-  /** Workflow observability, when declared. */
-  observability?: { level: GraphObservabilityLevel; sampleRate?: number };
+  /** Workflow observability selection, when declared; propagated to backends per run. */
+  observability?: GraphObservabilitySelection;
   /** Run concurrency ceiling, when declared. */
   concurrency?: number;
-  /** Resolve-only replay/cache-ledger/pinning selectors, when declared (not applied to backend behaviour in v1). */
+  /** Replay selector, when declared; `false` skips replay snapshots in the Mastra backend. */
   replay?: boolean;
+  /** Cache-ledger selector, when declared; `false` skips cache ledger recording in the Mastra backend. */
   cacheLedger?: boolean;
+  /**
+   * Pinning selector, when declared; `false` suppresses pin reads and auto-pin
+   * writes. Resolving to `false` fails with `GRAPH_DRIVER_FEATURE_UNSUPPORTED`
+   * (`unsupported: ["pinning"]`) when the document declares pinnable nodes.
+   */
   pinning?: boolean;
   /** Unknown C2-ish native keys that were ignored (one event per key). */
   ignoredKeys: string[];
@@ -242,19 +260,68 @@ function ignoredNativeKeys(value: unknown): string[] {
 }
 
 /**
- * @description Returns whether the document declares any pinnable node (`@pinnable` metadata).
- * @param {GraphWorkflowDocument} document - The canonical workflow document.
- * @returns {boolean} `true` when at least one node enables pinning.
+ * @description Returns whether a document node declares pinnable metadata (`@pinnable`).
+ * @param {object} node - The node instance to inspect.
+ * @returns {boolean} `true` when the node's merged pinning metadata enables pinning.
  */
-function documentHasPinnableNodes(document: GraphWorkflowDocument): boolean {
-  return (document.nodes ?? []).some((node) => {
-    const pinnable = (node.metadata as Record<string, unknown> | undefined)?.[
-      "pinnable"
-    ];
-    if (!pinnable || typeof pinnable !== "object") return false;
-    const record = pinnable as Record<string, unknown>;
-    return record["enabled"] !== false && record["strategy"] !== "disabled";
-  });
+function nodeDeclaresPinning(
+  node: GraphWorkflowDocument["nodes"][number]
+): boolean {
+  const raw = (node.metadata as Record<string, unknown> | undefined)?.[
+    "pinnable"
+  ];
+  if (!raw) return false;
+  const merged =
+    typeof raw === "object" && raw !== null
+      ? { ...DEFAULT_PINNING_METADATA, ...(raw as Record<string, unknown>) }
+      : { ...DEFAULT_PINNING_METADATA };
+  return merged.enabled === true && merged.strategy !== "disabled";
+}
+
+/**
+ * @description Returns whether a document declares any pinnable node under its
+ * effective pinning configuration.
+ * @summary Inspects the document recursively, descending into nested loop bodies,
+ * errorBoundary `try`/`catch`/`finally` bodies, and inline sub-workflow child
+ * documents carried on `core.flow.executeSubWorkflow` nodes while guarding
+ * against cycles. A node is assessed from its effective `@pinnable` config —
+ * document metadata merged over `DEFAULT_PINNING_METADATA` — and counts as
+ * pinnable when `enabled` is `true` and `strategy` is not `disabled`. Only
+ * inline `workflow` documents are traversed; `workflowId` references are left
+ * to the engine's asynchronous plan-tree pinning guard, which also covers
+ * manifest-declared pinning metadata. Used at admission to reject a top-level
+ * `pinning: false` selector for documents that declare pinnable nodes.
+ * @param {GraphWorkflowDocument} document - The canonical workflow document.
+ * @param {WeakSet<GraphWorkflowDocument>} [visited] - Documents already inspected.
+ * @returns {boolean} `true` when at least one node in the document tree enables pinning.
+ */
+function documentHasPinnableNodes(
+  document: GraphWorkflowDocument,
+  visited: WeakSet<GraphWorkflowDocument> = new WeakSet()
+): boolean {
+  if (visited.has(document)) return false;
+  visited.add(document);
+  for (const node of document.nodes ?? []) {
+    if (nodeDeclaresPinning(node)) return true;
+    const loopBody = node.loop?.body;
+    if (loopBody && documentHasPinnableNodes(loopBody, visited)) return true;
+    const boundary = node.errorBoundary;
+    for (const body of [boundary?.try, boundary?.catch, boundary?.finally]) {
+      if (body && documentHasPinnableNodes(body, visited)) return true;
+    }
+    const inlineWorkflow = graphNodeConfig(node)?.["workflow"];
+    if (
+      node.kind === "core.flow.executeSubWorkflow" &&
+      isGraphWorkflowDocumentShape(inlineWorkflow) &&
+      documentHasPinnableNodes(
+        inlineWorkflow as unknown as GraphWorkflowDocument,
+        visited
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -328,13 +395,19 @@ function assertNativeFeaturesHonoured(
  * @description Resolves a workflow's execution selection exactly once at admission.
  * @summary Rejects prototype-polluting keys in `settings.execution` before any resolver runs, applies the
  * fixed precedence — per-run override, decorator resolver, persisted literal snapshot, then deployment
- * default — expands `"auto"`, validates the selector/profile/observability/concurrency, merges the native
- * profile and override, and fails closed on any unsupported C0/C1/C2 request. Pure apart from resolver
- * evaluation; never mutates the document.
+ * default — expands `"auto"`, validates the selector/profile/observability/sample-rate/concurrency/replay/
+ * cache-ledger/pinning selectors, merges the native profile and override, and fails closed on any
+ * unsupported C0/C1/C2 request. `observabilitySampleRate` must be a finite number in `[0,1]`; any other
+ * value fails with `GRAPH_DRIVER_INVALID_SELECTOR`. A top-level `pinning: false` fails closed with
+ * `GRAPH_DRIVER_FEATURE_UNSUPPORTED` (`unsupported: ["pinning"]`) when the document declares pinnable nodes
+ * (`DCFG-8` contract), otherwise it resolves. Pure apart from resolver evaluation; never mutates the
+ * document.
  * @param {ResolveGraphExecutionInput} input - The document, override, deployment default, environment, and limits.
  * @returns {Promise<GraphExecutionSelection>} The resolved driver, profile, native features, and source.
- * @throws {GraphExecutionError} `GRAPH_DRIVER_INVALID_SELECTOR`, `GRAPH_DRIVER_RESOLVER_FAILED`,
- *   `GRAPH_DRIVER_UNKNOWN`, or `GRAPH_DRIVER_FEATURE_UNSUPPORTED`.
+ * @throws {GraphExecutionError} `GRAPH_DRIVER_INVALID_SELECTOR` (including a non-finite or
+ *   out-of-range `observabilitySampleRate`), `GRAPH_DRIVER_RESOLVER_FAILED`, `GRAPH_DRIVER_UNKNOWN`, or
+ *   `GRAPH_DRIVER_FEATURE_UNSUPPORTED` (including `pinning: false` when the document declares pinnable
+ *   nodes).
  * @example
  * ```ts
  * import { resolveGraphExecution } from "@decaf-ts/as-graph";
@@ -536,25 +609,47 @@ export async function resolveGraphExecution(
     snapshot?.observability,
     "observability"
   );
-  let observability: GraphExecutionSelection["observability"];
-  if (observabilityResolution.value !== undefined) {
-    if (!OBSERVABILITY_LEVELS.has(String(observabilityResolution.value))) {
-      throw new GraphExecutionError(
-        `Unknown observability level '${String(observabilityResolution.value)}' for workflow '${workflowId}'`,
-        "GRAPH_DRIVER_INVALID_SELECTOR",
-        { workflowId, observability: observabilityResolution.value }
-      );
-    }
+  let sampleRate: number | undefined;
+  if (
+    observabilityResolution.value !== undefined ||
+    config?.observabilitySampleRate !== undefined ||
+    snapshot?.observabilitySampleRate !== undefined
+  ) {
     const rateResolution = await resolveSelectionField<number>(
       config?.observabilitySampleRate,
       snapshot?.observabilitySampleRate,
       "observabilitySampleRate"
     );
+    if (rateResolution.value !== undefined) {
+      const value = rateResolution.value;
+      if (
+        typeof value !== "number" ||
+        !Number.isFinite(value) ||
+        value < 0 ||
+        value > 1
+      ) {
+        throw new GraphExecutionError(
+          `The observabilitySampleRate selector for workflow '${workflowId}' must be a finite number between 0 and 1`,
+          "GRAPH_DRIVER_INVALID_SELECTOR",
+          { workflowId, observabilitySampleRate: value }
+        );
+      }
+      sampleRate = value;
+    }
+  }
+  let observability: GraphExecutionSelection["observability"];
+  if (observabilityResolution.value !== undefined) {
+    const level = observabilityResolution.value as unknown;
+    if (typeof level !== "string" || !OBSERVABILITY_LEVELS.has(level)) {
+      throw new GraphExecutionError(
+        `Unknown observability level '${String(level)}' for workflow '${workflowId}'`,
+        "GRAPH_DRIVER_INVALID_SELECTOR",
+        { workflowId, observability: level }
+      );
+    }
     observability = {
-      level: observabilityResolution.value,
-      ...(typeof rateResolution.value === "number"
-        ? { sampleRate: rateResolution.value }
-        : {}),
+      level: level as GraphObservabilityLevel,
+      ...(sampleRate !== undefined ? { sampleRate } : {}),
     };
   }
 
@@ -603,6 +698,29 @@ export async function resolveGraphExecution(
     snapshot?.pinning,
     "pinning"
   );
+  for (const [fieldName, resolution] of [
+    ["replay", replay],
+    ["cacheLedger", cacheLedger],
+    ["pinning", pinning],
+  ] as const) {
+    if (
+      resolution.value !== undefined &&
+      typeof resolution.value !== "boolean"
+    ) {
+      throw new GraphExecutionError(
+        `The ${fieldName} selector for workflow '${workflowId}' must be a boolean`,
+        "GRAPH_DRIVER_INVALID_SELECTOR",
+        { workflowId, [fieldName]: resolution.value }
+      );
+    }
+  }
+  if (pinning.value === false && documentHasPinnableNodes(input.document)) {
+    throw new GraphExecutionError(
+      `The pinning selector for workflow '${workflowId}' cannot be disabled because the workflow declares pinnable nodes`,
+      "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+      { unsupported: ["pinning"] }
+    );
+  }
 
   const ignoredKeys = ignoredNativeKeys(nativeOverride);
 

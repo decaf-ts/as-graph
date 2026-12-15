@@ -114,6 +114,11 @@ export type GraphRunDocumentProvider = (
  * `AbortController`s, and finalizes the run's terminal state in the run
  * store. Exactly one execution per `runId` — repeated schedules await the
  * same completion promise.
+ *
+ * The run's `effectiveEngineId` is persisted from the engine's admission
+ * callback (`onExecutionAdmitted`), falling back to
+ * `result.metadata.execution.effectiveEngineId` when the callback was not
+ * invoked, so the run row records the driver that admitted it.
  */
 export class GraphRunExecutor {
   private readonly engine: GraphExecutionEngine;
@@ -187,6 +192,12 @@ export class GraphRunExecutor {
    * (deduplicated per `runId`). Engine events are mirrored to the run's SSE
    * stream; failures still emit a terminal event and finalize the run as
    * `failed`.
+   *
+   * During execution the engine delivers admission facts through
+   * `onExecutionAdmitted`; the executor stores the admitted
+   * `effectiveEngineId` on the run and persists it immediately. If admission
+   * facts were unavailable, it recovers the effective engine id from
+   * `result.metadata.execution.effectiveEngineId` before finalizing.
    */
   schedule(
     run: GraphRun,
@@ -241,6 +252,19 @@ export class GraphRunExecutor {
     this.timeouts.set(runId, timeout);
   }
 
+  /**
+   * @description Executes a scheduled run through the engine and finalizes its lifecycle state.
+   * @summary Persists the effective engine id reported by the engine's admission
+   * callback, or recovers it from the result's execution metadata when no
+   * callback value was recorded, before finalizing the terminal state.
+   * @param {GraphRun} current - The run record being executed.
+   * @param {GraphRunDocumentProvider} documentProvider - Resolves the canonical
+   * document and fingerprint the run executes.
+   * @param {GraphExecutionValues} inputs - The run's input values.
+   * @param {...MaybeContextualArg<Context>} args - Optional Decaf context
+   * arguments forwarded to the engine and stores.
+   * @returns {Promise<GraphRun>} The finalized run.
+   */
   private async runExecution(
     current: GraphRun,
     documentProvider: GraphRunDocumentProvider,
@@ -352,6 +376,10 @@ export class GraphRunExecutor {
             runId,
             abortSignal: this.controllers.get(runId)?.signal,
             metadata: { documentFingerprint: fingerprint },
+            onExecutionAdmitted: async (admission) => {
+              current.effectiveEngineId = admission.effectiveEngineId;
+              await this.persist(current, ...args);
+            },
             // The caller's principal travels with the run (a worker does not
             // execute inside the creating request's context).
             ...(this.auth.get(runId) ? { auth: this.auth.get(runId) } : {}),
@@ -360,6 +388,18 @@ export class GraphRunExecutor {
         );
       } catch (e: unknown) {
         lastError = errorPayloadOf(e);
+      }
+
+      if (!current.effectiveEngineId && result) {
+        const execution = result.metadata?.["execution"];
+        if (execution && typeof execution === "object" && !Array.isArray(execution)) {
+          const effective = (execution as Record<string, unknown>)[
+            "effectiveEngineId"
+          ];
+          if (typeof effective === "string" && effective.trim() !== "") {
+            current.effectiveEngineId = effective;
+          }
+        }
       }
 
       const abortReason = this.abortReason(runId);

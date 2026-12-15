@@ -9,8 +9,9 @@
  * input, falling back to `input`) is delivered to the child under the
  * configured `inputPort` (default `value`), and each child run propagates
  * `parentRunId: context.runId` plus the caller's auth, extends the execution
- * path with a `subworkflow` segment, and (in `perItem` mode) carries the
- * current item in the metadata. `once` runs one child and returns its
+ * path with a `subworkflow` segment, sets `inheritParentPinningGuard: true` to
+ * carry the parent's effective pinning safety constraints across the boundary,
+ * and (in `perItem` mode) carries the current item in the metadata. `once` runs one child and returns its
  * `result` output; `perItem` runs one child per normalized input item and
  * returns the collected results as an array — array-in, array-out. Both modes
  * also expose the last child's full `outputs` and its `childRunId` for
@@ -87,7 +88,11 @@ export class ExecuteSubWorkflowNode extends GraphNode<
    *
    * Each child run receives `parentRunId: context.runId`, a path extended with
    * a `subworkflow` segment, and the caller's auth and metadata, so cancelled
-   * parents and run logs correlate with the child.
+   * parents and run logs correlate with the child. Both `once` and `perItem`
+   * child calls also set `inheritParentPinningGuard: true`, so the child
+   * inherits the parent run's effective pinning safety constraints (top-level
+   * `pinning: false` and disabled native pin toggles) while still resolving its
+   * own execution driver selection independently.
    *
    * @param request - The execution request carrying the `value` (or `input`)
    *   payload.
@@ -131,6 +136,7 @@ export class ExecuteSubWorkflowNode extends GraphNode<
               path: [...context.path, "subworkflow"],
               auth: context.auth,
               metadata: { ...context.metadata, item },
+              inheritParentPinningGuard: true,
             },
             context
           ),
@@ -156,6 +162,7 @@ export class ExecuteSubWorkflowNode extends GraphNode<
           path: [...context.path, "subworkflow"],
           auth: context.auth,
           metadata: context.metadata,
+          inheritParentPinningGuard: true,
         },
         context
       ),

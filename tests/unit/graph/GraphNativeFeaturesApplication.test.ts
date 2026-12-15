@@ -21,10 +21,12 @@ import type {
   GraphExecutionEvent,
   GraphNativeDriverFeatures,
   GraphNodeInstance,
+  GraphNodeManifest,
   GraphWorkflowDocument,
 } from "../../../src/shared/graph";
 import {
   GraphExecutionEventType,
+  graphObservabilityEnabled,
   mergeGraphNativeFeatures,
 } from "../../../src/shared/graph";
 import { GraphNodeExecutorRegistry } from "../../../src/engine/registry/GraphNodeExecutorRegistry";
@@ -49,6 +51,7 @@ type KindSpec = {
   kind: string;
   inputs?: string[];
   outputs?: string[];
+  metadata?: GraphNodeManifest["metadata"];
   execute: GraphNodeExecutor["execute"];
 };
 
@@ -83,6 +86,7 @@ async function buildHarness(
             direction: "output" as const,
           })),
           parameters: [],
+          ...(spec.metadata ? { metadata: spec.metadata } : {}),
         },
         executor: { execute: spec.execute },
       })
@@ -118,6 +122,17 @@ function singleNodeDocument(
       documentEdge("e0", ["workflow", "value"], ["node", "node", "value"]),
       documentEdge("e1", ["node", "node", "result"], ["workflow", "result"]),
     ],
+  };
+}
+
+function singleNodeDocumentWithExecution(
+  workflowId: string,
+  kind: string,
+  execution: Record<string, unknown>
+): GraphWorkflowDocument {
+  return {
+    ...singleNodeDocument(workflowId, kind),
+    settings: { execution: execution as never },
   };
 }
 
@@ -384,7 +399,7 @@ describe("local backend native feature application (SAA-4613)", () => {
     ).toHaveLength(0);
   });
 
-  it("DCFG-9: reads a pin with empty dependency fingerprints when pinning.fingerprints is false, while default uses dependency fingerprints", async () => {
+  it("DCFG-9: fails closed when pinning.fingerprints is false on a pinnable node, while default executes normally", async () => {
     const adapter = await createRamGraphAdapter(
       `native-fingerprints-${Date.now()}-${Math.random()}`
     );
@@ -454,22 +469,25 @@ describe("local backend native feature application (SAA-4613)", () => {
       result: "fresh-from-source",
     });
 
-    const withoutFingerprints = await engine.execute(
-      document,
-      { value: 1 },
-      { nativeFeatures: nativeFeatures({ pinning: { fingerprints: false } }) }
-    );
-    expect(withoutFingerprints.status).toBe("succeeded");
-    expect(targetCalls).toBe(1);
-    expect(withoutFingerprints.nodeResults.second.fromCache).toBe(true);
-    expect(withoutFingerprints.nodeResults.second.outputs).toEqual({
-      result: "pinned-empty-deps",
+    await expect(
+      engine.execute(
+        document,
+        { value: 1 },
+        {
+          nativeFeatures: nativeFeatures({
+            pinning: { fingerprints: false },
+          }),
+        }
+      )
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+      details: { unsupported: ["pinning.fingerprints"] },
     });
-    expect(withoutFingerprints.outputs.result).toBe("pinned-empty-deps");
+    expect(targetCalls).toBe(1);
   });
 
-  it('DCFG-10: auto-pins an automatic-strategy node by default, while pinning.writes "off" suppresses auto-pin', async () => {
-    const runAutoPin = async (writes: "auto" | "off") => {
+  it('DCFG-10: auto-pins an automatic-strategy node by default and fails closed when pinning.writes is "off"', async () => {
+    const buildAutoPin = async (workflowId: string) => {
       let calls = 0;
       const { engine } = await buildHarness([
         {
@@ -482,44 +500,43 @@ describe("local backend native feature application (SAA-4613)", () => {
           },
         },
       ]);
-      const document = singleNodeDocument(
-        `native-autopin-${writes}`,
-        "test.autopin",
-        {
-          metadata: {
-            pinnable: {
-              enabled: true,
-              strategy: "automatic",
-              includeDependencies: false,
-            },
+      const document = singleNodeDocument(workflowId, "test.autopin", {
+        metadata: {
+          pinnable: {
+            enabled: true,
+            strategy: "automatic",
+            includeDependencies: false,
           },
-        }
-      );
-      const options =
-        writes === "off"
-          ? {
-              nativeFeatures: nativeFeatures({
-                pinning: { writes: "off" },
-              }),
-            }
-          : {};
-      const first = await engine.execute(document, { value: 1 }, options);
-      const second = await engine.execute(document, { value: 1 }, options);
-      return { calls, first, second };
+        },
+      });
+      return { engine, document, calls: () => calls };
     };
 
-    const auto = await runAutoPin("auto");
-    expect(auto.calls).toBe(1);
-    expect(auto.first.nodeResults.node.outputs).toEqual({ result: "run-1" });
-    expect(auto.second.nodeResults.node.fromCache).toBe(true);
-    expect(auto.second.nodeResults.node.status).toBe("cached");
-    expect(auto.second.nodeResults.node.outputs).toEqual({ result: "run-1" });
+    const auto = await buildAutoPin("native-autopin-auto");
+    const first = await auto.engine.execute(auto.document, { value: 1 });
+    const second = await auto.engine.execute(auto.document, { value: 1 });
+    expect(auto.calls()).toBe(1);
+    expect(first.nodeResults.node.outputs).toEqual({ result: "run-1" });
+    expect(second.nodeResults.node.fromCache).toBe(true);
+    expect(second.nodeResults.node.status).toBe("cached");
+    expect(second.nodeResults.node.outputs).toEqual({ result: "run-1" });
 
-    const off = await runAutoPin("off");
-    expect(off.calls).toBe(2);
-    expect(off.first.nodeResults.node.outputs).toEqual({ result: "run-1" });
-    expect(off.second.nodeResults.node.fromCache).not.toBe(true);
-    expect(off.second.nodeResults.node.outputs).toEqual({ result: "run-2" });
+    const off = await buildAutoPin("native-autopin-off");
+    await expect(
+      off.engine.execute(
+        off.document,
+        { value: 1 },
+        {
+          nativeFeatures: nativeFeatures({
+            pinning: { writes: "off" },
+          }),
+        }
+      )
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+      details: { unsupported: ["pinning.writes"] },
+    });
+    expect(off.calls()).toBe(0);
   });
 
   it("DCFG-12: scheduler.concurrency bounds in-flight layer nodes when opts.concurrency is unset", async () => {
@@ -635,7 +652,210 @@ describe("local backend native feature application (SAA-4613)", () => {
     expect(metricCounts["graph_node_duration_seconds"] ?? 0).toBe(0);
   });
 
-  it("DCFG-8: skips pinned-value reads when pinning.reads is false, while the default reuses the pin", async () => {
+  it("selectors: observability off disables node spans and metrics, full preserves them", async () => {
+    const { engine } = await buildHarness([
+      {
+        kind: "test.echo",
+        inputs: ["value"],
+        outputs: ["result"],
+        execute: (request) => ({ result: request.inputs.value }),
+      },
+    ]);
+
+    const off = await captureTelemetry(() =>
+      engine.execute(
+        twoNodeChain("selector-observability-off", "test.echo", "test.echo"),
+        { value: 1 },
+        { observability: { level: "off" } }
+      )
+    );
+    expect(off.result.status).toBe("succeeded");
+    expect(off.spans.filter((span) => span.name === "graph.node")).toHaveLength(0);
+    expect(off.metricCounts["graph_node_duration_seconds"] ?? 0).toBe(0);
+
+    const full = await captureTelemetry(() =>
+      engine.execute(
+        twoNodeChain("selector-observability-full", "test.echo", "test.echo"),
+        { value: 1 },
+        { observability: { level: "full" } }
+      )
+    );
+    expect(full.result.status).toBe("succeeded");
+    expect(full.spans.filter((span) => span.name === "graph.node")).toHaveLength(2);
+    expect(full.metricCounts["graph_node_duration_seconds"]).toBe(2);
+  });
+
+  it("selectors: undefined observability preserves default node spans and metrics", async () => {
+    const { engine } = await buildHarness([
+      {
+        kind: "test.echo",
+        inputs: ["value"],
+        outputs: ["result"],
+        execute: (request) => ({ result: request.inputs.value }),
+      },
+    ]);
+    const capture = await captureTelemetry(() =>
+      engine.execute(
+        twoNodeChain("selector-observability-default", "test.echo", "test.echo"),
+        { value: 1 }
+      )
+    );
+    expect(capture.result.status).toBe("succeeded");
+    expect(capture.spans.filter((span) => span.name === "graph.node")).toHaveLength(2);
+    expect(capture.metricCounts["graph_node_duration_seconds"]).toBe(2);
+  });
+
+  it("selectors: sampled observability is deterministic per runId with rate 0 off and 1 on", async () => {
+    const sampled = (sampleRate: number, runId?: string) =>
+      graphObservabilityEnabled({ level: "sampled", sampleRate }, runId);
+    expect(sampled(0, "run-a")).toBe(false);
+    expect(sampled(1, "run-a")).toBe(true);
+    expect(sampled(0.5, undefined)).toBe(false);
+    const stable = sampled(0.5, "stable-run-id");
+    for (let index = 0; index < 16; index += 1) {
+      expect(sampled(0.5, "stable-run-id")).toBe(stable);
+    }
+    const outcomes = new Set(
+      Array.from({ length: 64 }, (_, index) =>
+        sampled(0.5, `run-${index}`)
+      )
+    );
+    expect(outcomes.has(true)).toBe(true);
+    expect(outcomes.has(false)).toBe(true);
+
+    const { engine } = await buildHarness([
+      {
+        kind: "test.echo",
+        inputs: ["value"],
+        outputs: ["result"],
+        execute: (request) => ({ result: request.inputs.value }),
+      },
+    ]);
+    const runId = Array.from({ length: 64 }, (_, index) => `engine-run-${index}`).find(
+      (candidate) => sampled(0.5, candidate)
+    )!;
+    const enabled = await captureTelemetry(() =>
+      engine.execute(
+        twoNodeChain("selector-observability-sampled-on", "test.echo", "test.echo"),
+        { value: 1 },
+        { runId, observability: { level: "sampled", sampleRate: 0.5 } }
+      )
+    );
+    expect(enabled.result.status).toBe("succeeded");
+    expect(enabled.spans.filter((span) => span.name === "graph.node")).toHaveLength(2);
+    expect(enabled.metricCounts["graph_node_duration_seconds"]).toBe(2);
+
+    const disabled = await captureTelemetry(() =>
+      engine.execute(
+        twoNodeChain("selector-observability-sampled-off", "test.echo", "test.echo"),
+        { value: 1 },
+        {
+          runId: "always-off-run",
+          observability: { level: "sampled", sampleRate: 0 },
+        }
+      )
+    );
+    expect(disabled.result.status).toBe("succeeded");
+    expect(disabled.spans.filter((span) => span.name === "graph.node")).toHaveLength(0);
+    expect(disabled.metricCounts["graph_node_duration_seconds"] ?? 0).toBe(0);
+  });
+
+  it("selectors: pinning false fails closed for a pinnable node", async () => {
+    const adapter = await createRamGraphAdapter(
+      `selector-pin-read-${Date.now()}-${Math.random()}`
+    );
+    const store = createGraphValueRepository(adapter as never);
+    const pinningService = new GraphPinningService(
+      store,
+      new GraphPinningPolicy(),
+      new GraphPinningDependencyResolver()
+    );
+    let calls = 0;
+    const { engine } = await buildHarness(
+      [
+        {
+          kind: "test.pinnable",
+          inputs: ["value"],
+          outputs: ["result"],
+          execute: () => {
+            calls += 1;
+            return { result: `fresh-${calls}` };
+          },
+        },
+      ],
+      { valueAdapter: adapter }
+    );
+    const document = singleNodeDocument("selector-pin-read", "test.pinnable", {
+      metadata: {
+        pinnable: {
+          enabled: true,
+          strategy: "manual",
+          includeDependencies: false,
+        },
+      },
+    });
+    const plan = await engine.planDocument(document);
+    const node = plan.nodes[0];
+    const key = pinningService.createValueKey(
+      document.id,
+      node,
+      { value: 1 },
+      {}
+    );
+    const now = new Date().toISOString();
+    await store.writeCached(key, {
+      key,
+      outputs: { result: "pinned-value" },
+      pinned: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    await expect(
+      engine.execute(
+        document,
+        { value: 1 },
+        { pinning: false, usePinnedValues: true }
+      )
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+      details: { unsupported: ["pinning"] },
+    });
+    expect(calls).toBe(0);
+  });
+
+  it("selectors: pinning false fails closed for an automatic pinnable node", async () => {
+    let calls = 0;
+    const { engine } = await buildHarness([
+      {
+        kind: "test.autopin",
+        inputs: ["value"],
+        outputs: ["result"],
+        execute: () => {
+          calls += 1;
+          return { result: `run-${calls}` };
+        },
+      },
+    ]);
+    const document = singleNodeDocument("selector-pin-write", "test.autopin", {
+      metadata: {
+        pinnable: {
+          enabled: true,
+          strategy: "automatic",
+          includeDependencies: false,
+        },
+      },
+    });
+    await expect(
+      engine.execute(document, { value: 1 }, { pinning: false })
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+      details: { unsupported: ["pinning"] },
+    });
+    expect(calls).toBe(0);
+  });
+
+  it("DCFG-8: reuses a pin by default and fails closed when pinning.reads is false on a pinnable node", async () => {
     const adapter = await createRamGraphAdapter(
       `native-reads-${Date.now()}-${Math.random()}`
     );
@@ -695,17 +915,114 @@ describe("local backend native feature application (SAA-4613)", () => {
     });
     expect(readEnabled.outputs.result).toBe("pinned-value");
 
-    const readDisabled = await engine.execute(
-      document,
-      { value: 1 },
-      { nativeFeatures: nativeFeatures({ pinning: { reads: false } }) }
-    );
-    expect(readDisabled.status).toBe("succeeded");
-    expect(calls).toBe(1);
-    expect(readDisabled.nodeResults.node.fromCache).not.toBe(true);
-    expect(readDisabled.nodeResults.node.outputs).toEqual({
-      result: "fresh-1",
+    await expect(
+      engine.execute(
+        document,
+        { value: 1 },
+        { nativeFeatures: nativeFeatures({ pinning: { reads: false } }) }
+      )
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+      details: { unsupported: ["pinning.reads"] },
     });
-    expect(readDisabled.outputs.result).toBe("fresh-1");
+    expect(calls).toBe(0);
+  });
+
+  describe("manifest-declared pinning guard (SAA-4626)", () => {
+    const manifestPinnable: GraphNodeManifest["metadata"] = {
+      pinnable: { enabled: true, strategy: "manual" },
+    };
+
+    async function buildManifestHarness(
+      metadata?: GraphNodeManifest["metadata"]
+    ) {
+      return buildHarness([
+        {
+          kind: "test.manifest-pinnable",
+          inputs: ["value"],
+          outputs: ["result"],
+          ...(metadata ? { metadata } : {}),
+          execute: (request) => ({ result: request.inputs.value }),
+        },
+      ]);
+    }
+
+    it.each([
+      ["object", manifestPinnable],
+      ["truthy non-object", { pinnable: true }],
+    ])(
+      "fails closed when settings.execution.pinning is false and only the manifest declares pinnable metadata (%s)",
+      async (_label, metadata) => {
+        const { engine } = await buildManifestHarness(metadata);
+        await expect(
+          engine.execute(
+            singleNodeDocumentWithExecution(
+              "manifest-pinnable-execution-off",
+              "test.manifest-pinnable",
+              { pinning: false }
+            ),
+            { value: 1 }
+          )
+        ).rejects.toMatchObject({
+          graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+          details: { unsupported: ["pinning"] },
+        });
+      }
+    );
+
+    it.each([
+      ["reads false", { pinning: { reads: false } }, "pinning.reads"],
+      [
+        "fingerprints false",
+        { pinning: { fingerprints: false } },
+        "pinning.fingerprints",
+      ],
+      ["writes off", { pinning: { writes: "off" } }, "pinning.writes"],
+    ] as Array<
+      [string, Parameters<typeof mergeGraphNativeFeatures>[1], string]
+    >)(
+      "fails closed when native pinning toggle %s is requested for a manifest-only pinnable node",
+      async (_label, overrides, toggle) => {
+        const { engine } = await buildManifestHarness(manifestPinnable);
+        await expect(
+          engine.execute(
+            singleNodeDocument("manifest-pinnable-native", "test.manifest-pinnable"),
+            { value: 1 },
+            { nativeFeatures: nativeFeatures(overrides) }
+          )
+        ).rejects.toMatchObject({
+          graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+          details: { unsupported: [toggle] },
+        });
+      }
+    );
+
+    it("runs with settings.execution.pinning false when the manifest is not pinnable", async () => {
+      const { engine } = await buildManifestHarness();
+      const result = await engine.execute(
+        singleNodeDocumentWithExecution(
+          "manifest-not-pinnable-execution-off",
+          "test.manifest-pinnable",
+          { pinning: false }
+        ),
+        { value: 7 }
+      );
+      expect(result.status).toBe("succeeded");
+      expect(result.outputs.result).toBe(7);
+    });
+
+    it("runs a manifest-only pinnable node when pinning is enabled", async () => {
+      const { engine } = await buildManifestHarness(manifestPinnable);
+      const result = await engine.execute(
+        singleNodeDocumentWithExecution(
+          "manifest-pinnable-execution-on",
+          "test.manifest-pinnable",
+          { pinning: true }
+        ),
+        { value: 7 }
+      );
+      expect(result.status).toBe("succeeded");
+      expect(result.outputs.result).toBe(7);
+    });
   });
 });

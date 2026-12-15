@@ -78,6 +78,15 @@ export class GraphRunModel extends BaseModel {
   })
   documentFingerprint?: string;
 
+  /**
+   * Effective execution driver id the run was admitted on (for example `local`
+   * or `mastra`), persisted so resume can fail closed on a different driver.
+   * Absent on legacy rows admitted before the column existed.
+   */
+  @column()
+  @description("Effective execution driver id the run was admitted on")
+  effectiveEngineId?: string;
+
   /** Worker process executing the run (`hostname:pid:uuid`). */
   @column()
   @description("Worker process executing the run")

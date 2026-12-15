@@ -202,10 +202,12 @@ export function driver(
 
 /**
  * @description Declares the workflow's observability level selector for a workflow class.
- * @summary Workflow-class decorator equivalent to `@config({ observability: level })`. In v1 the selector
- * is resolved, validated, serialized, and recorded on the run's execution selection; it is not applied to
- * native or Mastra backend behaviour (backend application deferred to a follow-up ticket). The graph event
- * contract, run-bus/SSE, and visual state stay on regardless of the level.
+ * @summary Workflow-class decorator equivalent to `@config({ observability: level })`. At admission the
+ * selector is resolved, validated, serialized, recorded on the run's execution selection and metadata, and
+ * propagated to the selected backend on `GraphExecutionOptions.observability`: the local driver gates node
+ * telemetry spans/metrics per run and the Mastra backend selects its per-run observability instance, both
+ * via `graphObservabilityEnabled` (deterministic by run id). The graph event contract, run-bus/SSE, and
+ * visual state stay on regardless of the level.
  * @param {GraphExecutionValueOrResolver<GraphObservabilityLevel>} level - The literal `"off"`, `"sampled"`, or
  * `"full"` level or a resolver returning one.
  * @returns {ClassDecorator} The class decorator that writes the observability selection.

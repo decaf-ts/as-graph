@@ -442,18 +442,77 @@ restart), the persisted snapshot is used, then the deployment default.
 **Precedence** (highest first): per-run operator override (`engine.execute(document, inputs, { driver })`
 / `GraphExecutionOptions.driver`) → decorator resolver or literal → persisted literal snapshot →
 deployment default (`GRAPH_BACKEND_ENGINE`, default `local`). The run records `requestedEngineId`,
-`effectiveEngineId`, `source`, `profile`, and `fallbackUsed` in
+`effectiveEngineId`, `source`, `profile`, `fallbackUsed`, and any resolved selectors in
 `result.metadata.execution`. A workflow that declares a selection or receives an override emits
 one `DRIVER_SELECTED` admission event, plus `DRIVER_FALLBACK_USED` / `CONFIG_IGNORED` as applicable;
 a workflow that opts into nothing keeps the deployment default and emits none.
 
-**Resolve-only selectors in v1.** `observability`, `observabilitySampleRate`, `replay`,
-`cacheLedger`, and the top-level `pinning` selector are resolved, validated, serialized, and
-recorded on the run's execution selection/metadata, but they are **not applied** to native or
-Mastra backend behaviour in SAA-4579; backend application is deferred to a follow-up ticket. (The
-`native.pinning` toggles `DCFG-8/9/10` are separate and are applied by the local driver.) The
-execution record is also rejected recursively with `GRAPH_DRIVER_INVALID_SELECTOR` if it contains
-unsafe prototype keys (`__proto__`, `constructor`, `prototype`) before admission resolution.
+**Applied per-workflow selectors.** `observability`, `observabilitySampleRate`, `replay`,
+`cacheLedger`, and the top-level `pinning` selector are resolved, validated, serialized, recorded
+on the run's execution selection/metadata, and **applied by the selected backend**.
+`observabilitySampleRate` must be a finite number in `[0, 1]`; any other value fails admission with
+`GRAPH_DRIVER_INVALID_SELECTOR`. The per-run observability decision is deterministic from the run
+id via `graphObservabilityEnabled`: `off` disables, `full` enables, and `sampled` hashes the run id
+against `sampleRate` (omitted defaults to `1`; `<= 0` never samples, `>= 1` always samples). With
+no selector declared, today's full/enabled behaviour is preserved. Sampling is a deterministic
+all-or-nothing run-level decision (no partial trace sampling) and applies where the backend
+supports observability:
+
+- Native/local: the decision gates per-node telemetry spans and duration metrics, combined with
+  the existing `native.telemetry` toggles. Top-level `pinning: false` suppresses pin reads and
+  automatic pin writes. Pinning precedence is fail-closed: any explicit disabled source — caller
+  `GraphExecutionOptions.pinning: false`, engine `defaultOptions.pinning: false`, or a document /
+  environment `settings.execution` selector — resolves effective `pinning: false`; a document
+  `settings.execution.pinning: true` can never re-enable pinning disabled by the operator or
+  engine defaults. Native pin toggles merge fail-safe as well: caller/`defaultOptions`
+  `nativeFeatures` are merged with the resolved workflow selection instead of being discarded when
+  `settings.execution` exists, disabled toggles (`reads: false`, `fingerprints: false`,
+  `writes: "off"`) from either source win, and an inherited parent execution preserves disabled
+  caller native toggles. Admission fails closed with `GRAPH_DRIVER_FEATURE_UNSUPPORTED` and
+  `unsupported: ["pinning"]` when the document declares pinnable nodes (`@pinnable` enabled),
+  recursively checking loop bodies, errorBoundary `try`/`catch`/`finally` documents, and inline
+  `core.flow.executeSubWorkflow` child documents (`documentHasPinnableNodes`). After planning,
+  before any parent or child node executes, a recursive fail-closed guard walks the resolved plan
+  tree even when the parent has no pin toggle disabled — top-level nodes, nested loop bodies,
+  errorBoundary `try`/`catch`/`finally` documents, and inline or `workflowId`-referenced
+  `core.flow.executeSubWorkflow` child documents (resolved through `engine.getWorkflow`), reading
+  inline `workflow`/`workflowId` through `graphNodeConfig` (metadata → parameters → state
+  precedence, matching node hydration). For each sub-workflow child it resolves the child
+  document's own `settings.execution` selection (`resolveGraphExecution`), unions the child's
+  disabled pin toggles with the inherited constraints, and validates and plans each nested
+  document, descending recursively into its own loop, errorBoundary, and sub-workflow
+  descendants; it rejects when any node is pinnable via document `@pinnable` or manifest-declared
+  `pinnable` metadata (`GraphPinningPolicy.canPin`), including when the rejection comes from the
+  child's own disabled pin selector. Otherwise it resolves. Default/`true` preserves existing
+  behaviour. `native.pinning` (`DCFG-8/9/10`) remains separate and applies the same admission +
+  recursive post-plan fail-closed checks. An `errorBoundary` treats
+  `GRAPH_DRIVER_FEATURE_UNSUPPORTED` as non-catchable: the error is rethrown unchanged and the
+  `catch` and `finally` bodies are skipped, so an error boundary cannot mask a fail-closed pinning
+  guard.
+- Mastra: the per-run observability decision is passed through Mastra's `RequestContext`; a config
+  selector routes disabled/false runs to a `sampling: never` disabled observability instance and
+  enabled/full/selected-sampled runs to the default instance. `replay: false` skips Mastra
+  replay-snapshot recording; `cacheLedger: false` skips cache-ledger record/invalidate;
+  `pinning: false` skips the run pin context (no pin reads or writes). Undefined/`true` preserves
+  existing recording/pinning behaviour.
+
+Resolved selectors are recorded in `result.metadata.execution` alongside requested/effective
+engine ids, source, profile, and `fallbackUsed`. Effective `pinning` is fail-closed across
+sources: any explicit disabled source — caller `GraphExecutionOptions.pinning: false`, engine
+`defaultOptions.pinning: false`, or the document/environment selector — resolves `pinning: false`;
+a document `settings.execution.pinning: true` can never re-enable pinning disabled by the
+operator/defaults, and a parent's `pinning: false` is still forced onto sub-workflow children.
+Nested loop bodies and errorBoundary
+`try`/`catch`/`finally` bodies inherit the parent execution selection and effective options —
+including caller-supplied `observability`, `replay`, `cacheLedger`, and `pinning: false` — plus the
+parent's auth. Sub-workflow children remain their own runs and resolve their own driver selection,
+their own disabled pin selector is prevalidated in the parent's pre-execution plan-tree guard, and
+they inherit the parent run's effective pinning safety constraints — top-level `pinning: false` and
+disabled native pin toggles (`reads: false`, `fingerprints: false`, `writes: "off"`) — after
+admission through `inheritParentPinningGuard`/`applyParentPinningConstraints`; the resulting
+effective selectors are recorded in each child's `result.metadata.execution`. The execution record
+is also rejected recursively with `GRAPH_DRIVER_INVALID_SELECTOR` if it contains unsafe prototype
+keys (`__proto__`, `constructor`, `prototype`) before admission resolution.
 
 **Native profiles.** The driver id stays `local`; `native` is its execution profile.
 `native-balanced` (default) preserves the existing local behaviour. `native-throughput` is the
@@ -474,8 +533,17 @@ is deep-merged over the profile preset, and the defaults preserve today's behavi
 - `telemetry` (`DCFG-6/7`): per-node spans and metrics (currently `spans: false` disables both).
 - `pinning` (`DCFG-8/9/10`): pin reads, dependency fingerprints, and pin writes (`auto` | `off`;
   `auto` honours a node's `automatic` pin strategy). `fingerprints: false` skips recursive
-  dependency fingerprinting on pin reads; `writes: "off"` suppresses automatic pin writes. These
-  fail closed when the document declares a pinnable node.
+  dependency fingerprinting on pin reads; `writes: "off"` suppresses automatic pin writes. Disabled
+  toggles fail closed `GRAPH_DRIVER_FEATURE_UNSUPPORTED` when the document declares a pinnable node
+  or, recursively after planning before any parent or child node executes, when any node in the
+  resolved plan tree is pinnable — including nested loop bodies, errorBoundary
+  `try`/`catch`/`finally` documents, and inline or `workflowId`-referenced
+  `core.flow.executeSubWorkflow` child documents (resolved through `engine.getWorkflow`) — via
+  document `@pinnable` or manifest-declared `pinnable` metadata (`GraphPinningPolicy.canPin`),
+  naming the unsupported toggle(s). The guard runs even when the parent has no pin toggle disabled:
+  it resolves each sub-workflow child's own execution selection and unions the child's disabled
+  toggles with inherited constraints, and reads inline `workflow`/`workflowId` through
+  `graphNodeConfig` (metadata → parameters → state precedence).
 - `scheduler` (`DCFG-11/12`): `kind: "layered"` (eager scheduling is not implemented and fails
   closed) and `concurrency`, the in-flight node ceiling. Effective run concurrency resolves as
   explicit caller option → engine `defaultOptions.concurrency` → inherited parent/loop selection →
@@ -503,11 +571,30 @@ Mastra and fails closed on any other driver (`GRAPH_LOCAL_UNSUPPORTED_NODE_KIND`
 or empty selector fails `GRAPH_DRIVER_INVALID_SELECTOR`, and a thrown or timed-out resolver fails
 `GRAPH_DRIVER_RESOLVER_FAILED`. Only an explicitly configured `fallback: "default"` may admit on
 the deployment default, at admission only, recording both requested and effective ids. A
-sub-workflow child (`core.flow.executeSubWorkflow`) is a separate run and resolves its own driver;
-a loop body, which is not a run, inherits the parent run's driver. Cross-driver resume of a single
-run is **not validated in v1**: resume uses the engine's current backend. `GRAPH_DRIVER_RESUME_MISMATCH`
-remains registered/reserved and is not emitted; run engine identity and fail-closed cross-driver
-resume are deferred to a follow-up ticket.
+sub-workflow child (`core.flow.executeSubWorkflow`) is a separate run and resolves its own driver,
+and its own disabled pin selector is prevalidated by the parent's pre-execution plan-tree guard;
+it inherits the parent run's effective pinning safety constraints (`pinning: false` and disabled
+native pin toggles) after admission via `inheritParentPinningGuard`. A loop body or errorBoundary
+`try`/`catch`/`finally` body, which is not a run, inherits the parent run's execution selection,
+effective resolved selectors (including caller-supplied `pinning: false`), and auth; an
+`errorBoundary` treats `GRAPH_DRIVER_FEATURE_UNSUPPORTED` as non-catchable (rethrows unchanged,
+skips `catch` and `finally`).
+
+**Run engine identity and cross-driver resume.** Every run persists its admitted
+`effectiveEngineId` on `GraphRun`/`GraphRunModel` and in the serving projection; the durable
+`graph_run` table adds the `effectiveEngineId` column (including an idempotent
+`ALTER TABLE ... ADD COLUMN IF NOT EXISTS` for existing schemas). It is persisted at admission via
+`onExecutionAdmitted`; when admission facts were unavailable, the executor falls back to
+`result.metadata.execution.effectiveEngineId` before finalizing. `GraphRunService.resumeRun`
+resolves the resuming backend's driver id and compares it with the run's recorded
+`effectiveEngineId`: the same driver proceeds; a different driver fails closed with
+`GRAPH_DRIVER_RESUME_MISMATCH` (`ConflictError`, HTTP 409) before any backend `resume` call. A
+missing recorded id — including legacy rows predating the column — fails closed with the same code
+unless a legacy completed row's `result.metadata.execution.effectiveEngineId` can be recovered by
+conversion. A backend without `resume` still fails `GRAPH_RESUME_UNSUPPORTED_BACKEND` first.
+Existing rows without `effectiveEngineId` are safe to read (the converter falls back to legacy
+result metadata when present); suspended legacy rows without a recoverable engine id fail closed on
+resume. The column is additive. `GRAPH_DRIVER_RESUME_MISMATCH` is now emitted, not reserved.
 
 ##### Workflow seeding
 

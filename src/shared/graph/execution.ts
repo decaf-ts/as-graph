@@ -35,6 +35,67 @@ export type GraphNativeProfile = "native-balanced" | "native-throughput";
 export type GraphObservabilityLevel = "off" | "sampled" | "full";
 
 /**
+ * @description Per-run observability selection resolved at admission.
+ * @summary Carries the requested {@link GraphObservabilityLevel} and optional
+ * sampling rate. The engine propagates the selection to backends on
+ * `GraphExecutionOptions.observability` and records it on the run's execution
+ * metadata; backends evaluate it per run through
+ * {@link graphObservabilityEnabled} so the decision is deterministic by run id.
+ * @interface GraphObservabilitySelection
+ */
+export interface GraphObservabilitySelection {
+  /** The observability level (`off`, `sampled`, or `full`). */
+  level: GraphObservabilityLevel;
+  /**
+   * Sampling rate in the `[0,1]` range for the `sampled` level; defaults to `1`
+   * when omitted. The admission selector rejects non-finite or out-of-range
+   * values with `GRAPH_DRIVER_INVALID_SELECTOR`. Values `<= 0` disable sampling
+   * and values `>= 1` always sample.
+   */
+  sampleRate?: number;
+}
+
+/**
+ * @description Admission facts recorded on a run once its driver is resolved.
+ * @summary Delivered once per admitted run to
+ * `GraphExecutionOptions.onExecutionAdmitted` (nested body documents — loop and
+ * errorBoundary `try`/`catch`/`finally` bodies — that inherit their parent's
+ * selection are not admitted separately). `GraphRunExecutor` uses the
+ * effective engine id to persist the run's driver identity, and the same facts
+ * are recorded under `GraphExecutionResult.metadata.execution`.
+ * @interface GraphExecutionAdmissionRecord
+ */
+export interface GraphExecutionAdmissionRecord {
+  /** Run id assigned to the admitted execution. */
+  runId: string;
+  /** Canonical workflow id (`document.id || document.name`). */
+  workflowId: string;
+  /** Driver id requested by the workflow or override, after `auto` expansion. */
+  requestedEngineId: GraphConfiguredDriverId;
+  /**
+   * Driver id actually executing the run. Differs from the requested id when
+   * admission fallback supplied the deployment default.
+   */
+  effectiveEngineId: GraphConfiguredDriverId;
+  /** Source that supplied the driver selection (`override`, `decorator`, `snapshot`, or `deployment`). */
+  source: GraphExecutionResolutionSource;
+  /** Whether the admission fallback policy supplied the deployment default. */
+  fallbackUsed: boolean;
+  /** Resolved native driver profile, when an execution selection was resolved. */
+  profile?: GraphNativeProfile;
+  /** Resolved per-run observability selection, when declared. */
+  observability?: GraphObservabilitySelection;
+  /** Resolved replay selector, when declared; `false` skips replay snapshots. */
+  replay?: boolean;
+  /** Resolved cache-ledger selector, when declared; `false` skips cache ledger recording. */
+  cacheLedger?: boolean;
+  /** Resolved pinning selector, when declared; `false` suppresses pin reads and auto-pin writes. */
+  pinning?: boolean;
+  /** Effective run concurrency ceiling. */
+  concurrency?: number;
+}
+
+/**
  * Admission-time fallback policy. `strict` (default) fails closed when the
  * requested driver cannot run the workflow; `default` may admit the run on the
  * deployment default driver and records a `GRAPH_DRIVER_FALLBACK_USED` event.
@@ -341,9 +402,12 @@ export type GraphExecutionValueOrResolver<T> =
   | GraphExecutionResolver<T>;
 
 /**
- * The execution configuration authored via `@driver`/`@config`/`@observability`.
- * Every field accepts a literal or a resolver; `@observability(x)` is exactly
- * `@config({ observability: x })`.
+ * @description The execution configuration authored via `@driver`/`@config`/`@observability`.
+ * @summary Every field accepts a literal or a resolver evaluated once at run
+ * admission; `@observability(x)` is exactly `@config({ observability: x })`.
+ * Resolved selectors are validated by the admission resolver and propagated to
+ * the selected backend for the run.
+ * @interface GraphExecutionConfig
  */
 export interface GraphExecutionConfig {
   /** Execution configuration schema version (currently `1`). */
@@ -354,13 +418,44 @@ export interface GraphExecutionConfig {
   profile?: GraphExecutionValueOrResolver<GraphNativeProfile>;
   /** Admission-time fallback policy (never mid-run). */
   fallback?: GraphExecutionValueOrResolver<GraphExecutionFallback>;
-  /** Workflow observability level. Resolve-only in v1 (recorded, not applied to backend behaviour). */
+  /**
+   * Workflow observability level, resolved at admission and propagated to the
+   * selected backend on `GraphExecutionOptions.observability`. The local driver
+   * gates node telemetry spans/metrics and the Mastra backend selects its
+   * per-run observability instance through its `RequestContext`. The
+   * graph event contract, run-bus/SSE, and visual state stay on regardless of
+   * the level.
+   */
   observability?: GraphExecutionValueOrResolver<GraphObservabilityLevel>;
-  /** Sample rate for `observability: "sampled"`. Resolve-only in v1. */
+  /**
+   * Sample rate for `observability: "sampled"`. Must resolve to a finite number
+   * in the `[0,1]` range; any other value fails admission with
+   * `GRAPH_DRIVER_INVALID_SELECTOR`. Defaults to `1` when omitted. Sampling is
+   * deterministic for a given run id via `graphObservabilityEnabled`.
+   */
   observabilitySampleRate?: GraphExecutionValueOrResolver<number>;
-  /** Resolve-only replay/cache-ledger/pinning selectors in v1 (not applied to backend behaviour). */
+  /**
+   * Replay switch, resolved at admission and propagated on
+   * `GraphExecutionOptions.replay`; `false` skips replay snapshot recording in
+   * the Mastra backend. Undefined preserves the backend's existing behaviour.
+   */
   replay?: GraphExecutionValueOrResolver<boolean>;
+  /**
+   * Cache-ledger switch, resolved at admission and propagated on
+   * `GraphExecutionOptions.cacheLedger`; `false` skips cache ledger recording
+   * in the Mastra backend. Undefined preserves the backend's existing
+   * behaviour.
+   */
   cacheLedger?: GraphExecutionValueOrResolver<boolean>;
+  /**
+   * Pinning switch, resolved at admission and propagated on
+   * `GraphExecutionOptions.pinning`; `false` suppresses pin reads and auto-pin
+   * writes in the local driver and skips the pin context in the Mastra backend.
+   * Resolving to `false` fails admission with
+   * `GRAPH_DRIVER_FEATURE_UNSUPPORTED` (`unsupported: ["pinning"]`) when the
+   * document declares pinnable nodes (`DCFG-8` contract); otherwise it
+   * resolves. Undefined preserves the backend's existing behaviour.
+   */
   pinning?: GraphExecutionValueOrResolver<boolean>;
   /** Run concurrency ceiling. */
   concurrency?: GraphExecutionValueOrResolver<number | undefined>;
@@ -523,6 +618,49 @@ export function assertSafeGraphExecutionKeys(
  */
 export function isGraphNativeFeatureBag(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * @description Evaluates whether observability is enabled for a single run.
+ * @summary A missing selection enables observability (preserving existing
+ * behaviour), `off` disables it, and `full` enables it. For `sampled`, a
+ * deterministic FNV-1a hash of `runId` is mapped to `[0,1)` and compared with
+ * `sampleRate` (default `1`): non-finite or `<= 0` rates disable, rates `>= 1`
+ * always enable, and a missing run id disables fractional sampling. Because the
+ * decision depends only on the selection and run id, the local and Mastra
+ * backends agree per run.
+ * @param {GraphObservabilitySelection | undefined} selection - The resolved
+ * observability selection, or `undefined` when none was declared.
+ * @param {string | undefined} runId - The run id used for deterministic
+ * sampling; required for fractional `sampled` rates.
+ * @returns {boolean} `true` when observability should be recorded for the run,
+ * `false` when it is disabled or not sampled.
+ * @example
+ * ```ts
+ * import { graphObservabilityEnabled } from "@decaf-ts/as-graph/shared";
+ * graphObservabilityEnabled(undefined, "run-1"); // true
+ * graphObservabilityEnabled({ level: "off" }, "run-1"); // false
+ * graphObservabilityEnabled({ level: "sampled", sampleRate: 0.5 }, "run-1");
+ * ```
+ */
+export function graphObservabilityEnabled(
+  selection: GraphObservabilitySelection | undefined,
+  runId: string | undefined
+): boolean {
+  if (!selection) return true;
+  if (selection.level === "off") return false;
+  if (selection.level === "full") return true;
+  if (selection.level !== "sampled") return true;
+  const rate = selection.sampleRate ?? 1;
+  if (!Number.isFinite(rate) || rate <= 0) return false;
+  if (rate >= 1) return true;
+  if (!runId) return false;
+  let hash = 2166136261;
+  for (let index = 0; index < runId.length; index += 1) {
+    hash ^= runId.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) / 4294967296 < rate;
 }
 
 /**

@@ -26,6 +26,7 @@ import {
   GraphExecutionEventType,
   GraphExecutionStatus,
   GraphVisualState,
+  graphObservabilityEnabled,
 } from "../../shared/graph";
 import {
   GRAPH_DEFAULT_CONCURRENCY,
@@ -281,6 +282,12 @@ export function serializeResumeData(value: unknown): string {
 /**
  * Built-in reference graph execution backend. Registers itself under
  * {@link GRAPH_LOCAL_EXECUTION_BACKEND} on construction.
+ *
+ * Per-run execution selectors on {@link GraphExecutionOptions} are honoured
+ * alongside the native feature bag: `observability` gates node telemetry
+ * spans/metrics through {@link graphObservabilityEnabled} (deterministic by run
+ * id), and top-level `pinning: false` suppresses both pin reads and auto-pin
+ * writes. Undefined selectors preserve the previous behaviour.
  */
 export class LocalGraphExecutionBackend
   implements GraphExecutionBackend<LocalGraphExecutionBackendConfig>
@@ -683,6 +690,12 @@ export class LocalGraphExecutionBackend
    * Executes a validated/resolved workflow's plan against the facade-owned
    * frame carried by the request's event sink.
    *
+   * Per-run selectors are applied from `request.options`: `observability` gates
+   * each node's telemetry span and duration metric through
+   * {@link graphObservabilityEnabled} (deterministic for the run id), and
+   * top-level `pinning: false` suppresses pin reads and auto-pin writes while
+   * leaving the native `pinning` feature bag and `usePinnedValues` untouched.
+   *
    * @param request - The execution request.
    * @returns The complete execution result.
    * @throws {GraphExecutionError} when the request's sink is not the
@@ -895,6 +908,7 @@ export class LocalGraphExecutionBackend
     // feature switch lets a run opt out of the pin store read; it defaults on.
     if (
       this.features.pinning &&
+      opts.pinning !== false &&
       opts.nativeFeatures?.pinning.reads !== false &&
       opts.usePinnedValues
     ) {
@@ -1020,7 +1034,8 @@ export class LocalGraphExecutionBackend
 
       const telemetry =
         this.features.telemetry &&
-        opts.nativeFeatures?.telemetry.spans !== false;
+        opts.nativeFeatures?.telemetry.spans !== false &&
+        graphObservabilityEnabled(opts.observability, frame.runId);
       const nodeStarted = telemetry ? performance.now() : 0;
       let nodeStatus = "succeeded";
       let rawOutputs: GraphExecutionValues | undefined;
@@ -1503,6 +1518,7 @@ export class LocalGraphExecutionBackend
    * @description Attempts to read a pinned value for the node.
    * @summary Returns the cached outputs when a valid pinned value exists, or `undefined` to proceed with
    * normal execution. Dependency fingerprints are skipped when `native.pinning.fingerprints` is `false`.
+   * The caller skips this read entirely when the run's top-level `pinning` option is `false`.
    * @param {GraphExecutionFrame} frame - The run frame holding the value store and node results.
    * @param {GraphExecutionPlan} plan - The run's execution plan.
    * @param {GraphExecutionPlanNode} planNode - The node whose pinned value is checked.
@@ -1754,8 +1770,9 @@ export class LocalGraphExecutionBackend
 
   /**
    * @description Persists a completed node's outputs when its pinning strategy is `automatic` (`DCFG-10`).
-   * @summary `native.pinning.writes: "off"` suppresses the write; the default `auto` honours the node's pin
-   * strategy. Pin failures never fail the node execution.
+   * @summary The run's top-level `pinning: false` option suppresses the write, as does
+   * `native.pinning.writes: "off"`; the default `auto` honours the node's pin strategy. Pin failures
+   * never fail the node execution.
    * @param {GraphExecutionFrame} frame - The run frame holding the value store and node results.
    * @param {GraphExecutionPlan} plan - The run's execution plan.
    * @param {GraphExecutionPlanNode} planNode - The node that just completed.
@@ -1769,6 +1786,7 @@ export class LocalGraphExecutionBackend
     opts: GraphExecutionOptions
   ): Promise<void> {
     if (!this.features.pinning) return;
+    if (opts.pinning === false) return;
     if (opts.nativeFeatures?.pinning.writes === "off") return;
     const cache = this.planCacheEnabled(opts);
     const policy = cache ? this.pinningPolicy : new GraphPinningPolicy();

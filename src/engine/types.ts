@@ -11,9 +11,11 @@
 import type {
   GraphConfiguredDriverId,
   GraphCredentialReference,
+  GraphExecutionAdmissionRecord,
   GraphJsonValue,
   GraphNativeDriverFeatures,
   GraphNodeInstance,
+  GraphObservabilitySelection,
   GraphWorkflowDocument,
 } from "../shared/graph";
 
@@ -53,7 +55,12 @@ export type GraphPortName = string;
 export type GraphExecutionValues = Record<string, unknown>;
 
 /**
- * Options that influence a single execution of a workflow.
+ * @description Options that influence a single execution of a workflow.
+ * @summary Includes run identity, limits, auth, and driver overrides, plus the
+ * resolved execution selectors populated at admission (`observability`,
+ * `replay`, `cacheLedger`, `pinning`). Undefined selectors preserve the
+ * backend's existing behaviour.
+ * @interface GraphExecutionOptions
  */
 export interface GraphExecutionOptions {
   runId?: GraphRunId;
@@ -102,12 +109,61 @@ export interface GraphExecutionOptions {
    */
   nativeFeatures?: GraphNativeDriverFeatures;
   /**
-   * Internal nested-execution flag for loop bodies (which are not runs): when
+   * Internal nested-execution flag for nested body documents (loop bodies and
+   * errorBoundary `try`/`catch`/`finally` bodies, which are not runs): when
    * true with a `parentRunId`, the nested execution inherits the parent run's
    * resolved execution selection (driver, profile, native features, source and
-   * fallback) instead of resolving its own or the deployment default.
+   * fallback) and effective selectors instead of resolving its own or the
+   * deployment default.
    */
   inheritParentExecution?: boolean;
+  /**
+   * Internal sub-workflow-child flag: when true with a `parentRunId`, the child
+   * resolves its own execution selection (preserving independent driver
+   * selection) but inherits the parent run's effective pinning safety
+   * constraints — top-level `pinning: false` and disabled native pin toggles
+   * (`reads: false`, `fingerprints: false`, `writes: "off"`) — after admission,
+   * so parent-level pin suppression cannot be lost across the sub-workflow
+   * boundary. Ignored for nested body documents that already inherit the parent
+   * selection via `inheritParentExecution`.
+   */
+  inheritParentPinningGuard?: boolean;
+  /**
+   * Resolved per-run observability selection, propagated at admission from the
+   * workflow's execution selection (and inherited by nested body documents).
+   * The local driver uses it to gate node telemetry spans/metrics through
+   * `graphObservabilityEnabled` (deterministic by run id) and the Mastra
+   * backend passes the evaluated boolean to its observability registry.
+   * Undefined preserves the backend's existing behaviour.
+   */
+  observability?: GraphObservabilitySelection;
+  /**
+   * Resolved replay selector, propagated at admission. `false` skips replay
+   * snapshot recording in the Mastra backend; undefined preserves existing
+   * behaviour.
+   */
+  replay?: boolean;
+  /**
+   * Resolved cache-ledger selector, propagated at admission. `false` skips
+   * cache ledger recording in the Mastra backend; undefined preserves existing
+   * behaviour.
+   */
+  cacheLedger?: boolean;
+  /**
+   * Resolved pinning selector, propagated at admission. `false` suppresses pin
+   * reads and auto-pin writes in the local driver and skips the pin context in
+   * the Mastra backend; undefined preserves existing behaviour.
+   */
+  pinning?: boolean;
+  /**
+   * Internal admission callback invoked once when the run's driver is resolved,
+   * with the effective driver/admission facts. Nested body executions (loop and
+   * errorBoundary bodies) that inherit their parent's selection do not invoke it
+   * again. `GraphRunExecutor` uses it to persist the run's effective engine id.
+   */
+  onExecutionAdmitted?: (
+    admission: GraphExecutionAdmissionRecord
+  ) => void | Promise<void>;
 }
 
 /**

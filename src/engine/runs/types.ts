@@ -47,6 +47,13 @@ export interface GraphRun {
   error?: GraphExecutionErrorPayload;
   /** Fingerprint of the executed document (stable SHA-256). */
   documentFingerprint?: string;
+  /**
+   * Effective execution driver id the run was admitted on (for example `local`
+   * or `mastra`). Persisted on the run row and required to match the resuming
+   * backend's driver id; missing or mismatched values fail resume closed with
+   * `GRAPH_DRIVER_RESUME_MISMATCH`.
+   */
+  effectiveEngineId?: string;
   /** Worker process executing the run. */
   workerId?: string;
   /** ISO timestamp of the executing worker's last liveness beat. */

@@ -98,13 +98,18 @@ class NoResumeBackend implements GraphExecutionBackend {
 }
 
 /** Builds a run record owned by `ownerUser`. */
-function makeRun(ownerUser: string | null): GraphRun {
+function makeRun(
+  ownerUser: string | null,
+  extra: Partial<GraphRun> = {}
+): GraphRun {
   return {
     runId: `run-${ownerUser ?? "anon"}`,
     workflowId: "wf-resume",
     ownerUser,
     status: "running",
+    effectiveEngineId: "local",
     createdAt: new Date().toISOString(),
+    ...extra,
   };
 }
 
@@ -117,7 +122,13 @@ function makeRun(ownerUser: string | null): GraphRun {
 function buildService(
   backend: GraphExecutionBackend,
   run: GraphRun,
-  options: { allowAnonymousAccess?: boolean } = {}
+  options: {
+    allowAnonymousAccess?: boolean;
+    defaultEngineId?: string;
+    driverIdOf?: (backend: GraphExecutionBackend) => string | undefined;
+    omitDriverIdOf?: boolean;
+    omitDriverIds?: boolean;
+  } = {}
 ): { service: GraphRunService; events: InMemoryGraphRunEventStore } {
   const store = {
     saveRun: async () => undefined,
@@ -125,8 +136,20 @@ function buildService(
     listRuns: async () => [],
   } as unknown as GraphRunStore;
   const events = new InMemoryGraphRunEventStore();
-  const engine = { backend } as unknown as GraphExecutionEngine;
-  const service = new GraphRunService(engine, store, events, options);
+  const engineDouble: Record<string, unknown> = { backend };
+  if (!options.omitDriverIds) {
+    if (!options.omitDriverIdOf) {
+      engineDouble.driverIdOf =
+        options.driverIdOf ?? (() => options.defaultEngineId ?? "local");
+    }
+    engineDouble.defaultEngineId = options.defaultEngineId ?? "local";
+  }
+  const engine = engineDouble as unknown as GraphExecutionEngine;
+  const service = new GraphRunService(engine, store, events, {
+    ...(options.allowAnonymousAccess !== undefined
+      ? { allowAnonymousAccess: options.allowAnonymousAccess }
+      : {}),
+  });
   return { service, events };
 }
 
@@ -205,7 +228,9 @@ describe("GraphRunService.resumeRun (SAA-196 C14)", () => {
 
   it("3. a backend without resume fails closed with GRAPH_RESUME_UNSUPPORTED_BACKEND and publishes no event", async () => {
     const backend = new NoResumeBackend();
-    const run = makeRun("alice");
+    // A mismatched recorded driver would trigger GRAPH_DRIVER_RESUME_MISMATCH,
+    // so this proves the unsupported-backend check runs first.
+    const run = makeRun("alice", { effectiveEngineId: "mastra" });
     const { service, events } = buildService(backend, run);
 
     const caught = await captureRejection(
@@ -291,5 +316,95 @@ describe("GraphRunService.resumeRun (SAA-196 C14)", () => {
     expect(caught).toBeInstanceOf(NotFoundError);
     expect(backend.resumeCalls).toHaveLength(0);
     expect(await events.listAfter("does-not-exist", 0)).toHaveLength(0);
+  });
+
+  it("7. a different-driver resume fails closed with GRAPH_DRIVER_RESUME_MISMATCH and never calls backend.resume", async () => {
+    const backend = new StubResumeBackend();
+    const run = makeRun("alice", { effectiveEngineId: "local" });
+    const { service, events } = buildService(backend, run, {
+      driverIdOf: () => "mastra",
+      defaultEngineId: "mastra",
+    });
+
+    const caught = await captureRejection(
+      service.resumeRun(run.runId, { step: "s1" }, "alice")
+    );
+    expect(caught).toBeInstanceOf(GraphExecutionError);
+    expect((caught as GraphExecutionError).graphCode).toBe(
+      "GRAPH_DRIVER_RESUME_MISMATCH"
+    );
+    expect(backend.resumeCalls).toHaveLength(0);
+    expect(await events.listAfter(run.runId, 0)).toHaveLength(0);
+  });
+
+  it("8. a run missing the recorded effectiveEngineId fails closed", async () => {
+    const backend = new StubResumeBackend();
+    const run = makeRun("alice");
+    delete run.effectiveEngineId;
+    const { service, events } = buildService(backend, run);
+
+    const caught = await captureRejection(
+      service.resumeRun(run.runId, { step: "s1" }, "alice")
+    );
+    expect(caught).toBeInstanceOf(GraphExecutionError);
+    expect((caught as GraphExecutionError).graphCode).toBe(
+      "GRAPH_DRIVER_RESUME_MISMATCH"
+    );
+    expect(backend.resumeCalls).toHaveLength(0);
+    expect(await events.listAfter(run.runId, 0)).toHaveLength(0);
+  });
+
+  it("9. a legacy run without the effectiveEngineId column fails closed even when legacy result metadata names a driver", async () => {
+    const backend = new StubResumeBackend();
+    const run = makeRun("alice", {
+      result: {
+        metadata: { execution: { effectiveEngineId: "local" } },
+      } as unknown as GraphRun["result"],
+    });
+    delete run.effectiveEngineId;
+    const { service } = buildService(backend, run);
+
+    const caught = await captureRejection(
+      service.resumeRun(run.runId, { step: "s1" }, "alice")
+    );
+    expect(caught).toBeInstanceOf(GraphExecutionError);
+    expect((caught as GraphExecutionError).graphCode).toBe(
+      "GRAPH_DRIVER_RESUME_MISMATCH"
+    );
+    expect(backend.resumeCalls).toHaveLength(0);
+  });
+
+  it("10. an engine double without a resolvable driver id fails closed", async () => {
+    const backend = new StubResumeBackend();
+    const run = makeRun("alice");
+    const { service } = buildService(backend, run, {
+      omitDriverIds: true,
+    });
+
+    const caught = await captureRejection(
+      service.resumeRun(run.runId, { step: "s1" }, "alice")
+    );
+    expect(caught).toBeInstanceOf(GraphExecutionError);
+    expect((caught as GraphExecutionError).graphCode).toBe(
+      "GRAPH_DRIVER_RESUME_MISMATCH"
+    );
+    expect(backend.resumeCalls).toHaveLength(0);
+  });
+
+  it("11. falls back to the engine defaultEngineId when driverIdOf is unavailable and admits a matching run", async () => {
+    const backend = new StubResumeBackend();
+    const run = makeRun("alice", { effectiveEngineId: "legacy-default" });
+    const { service } = buildService(backend, run, {
+      defaultEngineId: "legacy-default",
+      omitDriverIdOf: true,
+    });
+
+    const audit = await service.resumeRun(
+      run.runId,
+      { step: "approval" },
+      "alice"
+    );
+    expect(audit.runId).toBe(run.runId);
+    expect(backend.resumeCalls).toHaveLength(1);
   });
 });

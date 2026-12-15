@@ -10,7 +10,13 @@ import { isGraphRunStatus } from "../../shared/graph";
 import { GraphRunModel } from "../../shared/graph";
 import type { GraphRun } from "./types";
 
-/** Converts an engine-side {@link GraphRun} into its persistable model row. */
+/**
+ * @description Converts an engine-side {@link GraphRun} into its persistable model row.
+ * @summary Copies the lifecycle fields, result/error payloads, and the admitted
+ * `effectiveEngineId` when present.
+ * @param {GraphRun} run - The engine-side run to convert.
+ * @returns {GraphRunModel} The persistable model row.
+ */
 export function runToModel(run: GraphRun): GraphRunModel {
   return new GraphRunModel({
     runId: run.runId,
@@ -19,6 +25,9 @@ export function runToModel(run: GraphRun): GraphRunModel {
     status: run.status,
     ...(run.documentFingerprint
       ? { documentFingerprint: run.documentFingerprint }
+      : {}),
+    ...(run.effectiveEngineId
+      ? { effectiveEngineId: run.effectiveEngineId }
       : {}),
     ...(run.result !== undefined
       ? { result: toJsonSafe(run.result) as Record<string, unknown> }
@@ -38,9 +47,18 @@ export function runToModel(run: GraphRun): GraphRunModel {
   });
 }
 
-/** Converts a persisted model row back into the engine-side {@link GraphRun}. */
+/**
+ * @description Converts a persisted model row back into the engine-side {@link GraphRun}.
+ * @summary Restores `effectiveEngineId` from the persisted column, falling back
+ * for legacy rows to `result.metadata.execution.effectiveEngineId` when the
+ * column is absent, and converts the remaining fields back to engine shapes.
+ * @param {GraphRunModel} model - The persisted run row.
+ * @returns {GraphRun} The engine-side run.
+ */
 export function modelToRun(model: GraphRunModel): GraphRun {
   const result = model.result as GraphRun["result"];
+  const effectiveEngineId =
+    model.effectiveEngineId ?? legacyEffectiveEngineIdOf(result);
   return {
     runId: model.runId,
     workflowId: model.workflowId,
@@ -54,6 +72,7 @@ export function modelToRun(model: GraphRunModel): GraphRun {
     ...(model.documentFingerprint
       ? { documentFingerprint: model.documentFingerprint }
       : {}),
+    ...(effectiveEngineId ? { effectiveEngineId } : {}),
     ...(model.workerId ? { workerId: model.workerId } : {}),
     ...(model.heartbeatAt ? { heartbeatAt: new Date(model.heartbeatAt).toISOString() } : {}),
     ...(model.suspendedAt ? { suspendedAt: new Date(model.suspendedAt).toISOString() } : {}),
@@ -70,6 +89,27 @@ export function modelToRun(model: GraphRunModel): GraphRun {
 function toJsonSafe(value: unknown): Record<string, unknown> | undefined {
   if (value === undefined || value === null) return undefined;
   return JSON.parse(JSON.stringify(value)) as Record<string, unknown>;
+}
+
+/**
+ * @description Reads the effective engine id from a legacy run result's execution metadata.
+ * @summary Used by {@link modelToRun} when a row predates the `effectiveEngineId` column.
+ * @param {GraphExecutionResult | undefined} result - The persisted execution result, when present.
+ * @returns {string | undefined} The non-empty effective engine id, or `undefined` when absent.
+ */
+function legacyEffectiveEngineIdOf(
+  result: GraphRun["result"] | undefined
+): string | undefined {
+  const execution = result?.metadata?.["execution"];
+  if (
+    !execution ||
+    typeof execution !== "object" ||
+    Array.isArray(execution)
+  ) {
+    return undefined;
+  }
+  const value = (execution as Record<string, unknown>)["effectiveEngineId"];
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
 /**

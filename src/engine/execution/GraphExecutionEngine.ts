@@ -44,6 +44,7 @@ import {
   isGraphJsonSafeValue,
   isGraphTestStepTarget,
   isGraphWorkflowDocumentShape,
+  mergeGraphNativeFeatures,
 } from "../../shared/graph";
 import {
   GraphExecutionError,
@@ -51,6 +52,7 @@ import {
   GraphRunCancelledError,
 } from "../errors";
 import { graphNodeRequiresMastraEngine } from "./GraphNodeEngineRequirements";
+import { graphNodeConfig } from "../../node/base";
 import {
   GraphNodeCredentialResolver,
   type GraphNodeCredentialServices,
@@ -191,6 +193,151 @@ export function stripFacadeOwnedBackendConfig(
     sanitized[key] = value;
   }
   return sanitized;
+}
+
+/**
+ * Canonical ordering of pinning toggle identifiers reported by the fail-closed
+ * pinning guard.
+ */
+const GRAPH_PINNING_TOGGLE_ORDER = [
+  "pinning",
+  "pinning.reads",
+  "pinning.fingerprints",
+  "pinning.writes",
+] as const;
+
+/**
+ * Derives the pinning toggle identifiers disabled by the given options.
+ *
+ * @description Reports the top-level `pinning: false` selector and each
+ * disabled native pin toggle (`reads: false`, `fingerprints: false`,
+ * `writes: "off"`) as stable identifiers in
+ * {@link GRAPH_PINNING_TOGGLE_ORDER} order. Used both to detect violations in
+ * the plan tree and to preserve caller-disabled toggles when inheriting parent
+ * execution.
+ * @param opts - The effective options to inspect.
+ * @returns The disabled pinning toggle identifiers, or `[]` when pinning is fully enabled.
+ */
+function graphPinningUnsupportedToggles(opts: {
+  pinning?: boolean;
+  nativeFeatures?: GraphNativeDriverFeatures;
+}): string[] {
+  const unsupported: string[] = [];
+  if (opts.pinning === false) unsupported.push("pinning");
+  if (opts.nativeFeatures?.pinning?.reads === false) {
+    unsupported.push("pinning.reads");
+  }
+  if (opts.nativeFeatures?.pinning?.fingerprints === false) {
+    unsupported.push("pinning.fingerprints");
+  }
+  if (opts.nativeFeatures?.pinning?.writes === "off") {
+    unsupported.push("pinning.writes");
+  }
+  return unsupported;
+}
+
+/**
+ * Unions disabled pinning toggle identifiers from several sources.
+ *
+ * @description Deduplicates the supplied toggle groups and returns them in
+ * canonical {@link GRAPH_PINNING_TOGGLE_ORDER} order. Because pinning toggles
+ * are safety constraints, a toggle disabled by any source stays disabled.
+ * @param groups - Toggle identifier groups to union.
+ * @returns The unique disabled toggle identifiers in canonical order.
+ */
+function mergeGraphPinningUnsupported(
+  ...groups: ReadonlyArray<readonly string[]>
+): string[] {
+  const merged = new Set<string>();
+  for (const group of groups) {
+    for (const toggle of group) merged.add(toggle);
+  }
+  return GRAPH_PINNING_TOGGLE_ORDER.filter((toggle) => merged.has(toggle));
+}
+
+/**
+ * Merges native driver features fail-safe so disabled pinning toggles from
+ * either source win.
+ *
+ * @description Overrides replace scalar and per-category native feature
+ * settings as usual, except pinning toggles: `reads: false`,
+ * `fingerprints: false`, and `writes: "off"` in either `base` or `override`
+ * stay disabled in the merged result. This keeps a document's
+ * `settings.execution.nativeFeatures` or inherited parent features from
+ * re-enabling pin behavior that the caller or `defaultOptions` turned off.
+ * @param base - The lower-precedence native feature set.
+ * @param override - The higher-precedence native feature set.
+ * @returns The merged native feature set, or the defined operand when only one is supplied.
+ */
+function mergeGraphNativeFeaturesFailSafe(
+  base: GraphNativeDriverFeatures | undefined,
+  override: GraphNativeDriverFeatures | undefined
+): GraphNativeDriverFeatures | undefined {
+  if (!base) return override;
+  if (!override) return base;
+  const merged: GraphNativeDriverFeatures = {
+    ...base,
+    events: { ...base.events, ...(override.events ?? {}) },
+    telemetry: { ...base.telemetry, ...(override.telemetry ?? {}) },
+    pinning: { ...base.pinning, ...(override.pinning ?? {}) },
+    scheduler: { ...base.scheduler, ...(override.scheduler ?? {}) },
+    checkpoint: { ...base.checkpoint, ...(override.checkpoint ?? {}) },
+    logging: { ...base.logging, ...(override.logging ?? {}) },
+    plan: { ...base.plan, ...(override.plan ?? {}) },
+    errorPayload: { ...base.errorPayload, ...(override.errorPayload ?? {}) },
+    values: { ...base.values, ...(override.values ?? {}) },
+    abort: { ...base.abort, ...(override.abort ?? {}) },
+    auth: { ...base.auth, ...(override.auth ?? {}) },
+    budget: override.budget ?? base.budget,
+  };
+  merged.pinning = {
+    reads:
+      base.pinning.reads === false || override.pinning?.reads === false
+        ? false
+        : override.pinning?.reads ?? base.pinning.reads,
+    fingerprints:
+      base.pinning.fingerprints === false ||
+      override.pinning?.fingerprints === false
+        ? false
+        : override.pinning?.fingerprints ?? base.pinning.fingerprints,
+    writes:
+      base.pinning.writes === "off" || override.pinning?.writes === "off"
+        ? "off"
+        : override.pinning?.writes ?? base.pinning.writes,
+  };
+  return merged;
+}
+
+/**
+ * Forces the given disabled pinning toggles onto a native feature set while
+ * preserving every other setting.
+ *
+ * @description Applies `pinning.reads`/`pinning.fingerprints` as `false` and
+ * `pinning.writes` as `"off"`. When `features` is `undefined` and at least one
+ * toggle is disabled, the base is the merged default native feature set so the
+ * returned features remain complete. Returns `features` unchanged when no pin
+ * toggle is disabled.
+ * @param features - The existing native feature set to constrain.
+ * @param unsupported - Disabled pinning toggle identifiers to force.
+ * @returns The constrained native feature set.
+ */
+function applyDisabledGraphPinningToggles(
+  features: GraphNativeDriverFeatures | undefined,
+  unsupported: readonly string[]
+): GraphNativeDriverFeatures | undefined {
+  const reads = unsupported.includes("pinning.reads");
+  const fingerprints = unsupported.includes("pinning.fingerprints");
+  const writes = unsupported.includes("pinning.writes");
+  if (!reads && !fingerprints && !writes) return features;
+  const base = features ?? mergeGraphNativeFeatures(undefined, undefined);
+  return {
+    ...base,
+    pinning: {
+      reads: reads ? false : base.pinning.reads,
+      fingerprints: fingerprints ? false : base.pinning.fingerprints,
+      writes: writes ? "off" : base.pinning.writes,
+    },
+  };
 }
 
 /** Built-in driver ids treated as "known" even when the deployment has not registered them. */
@@ -687,7 +834,7 @@ export class GraphExecutionEngine
   private readonly runRootId = new Map<string, string>();
   /** Sub-workflow child-run count per root run. */
   private readonly rootChildRunCounts = new Map<string, number>();
-  /** Resolved execution selection of each in-flight run, for loop-body inheritance. */
+  /** Resolved execution selection of each in-flight run, for nested-body inheritance. */
   private readonly runExecutions = new Map<
     string,
     {
@@ -698,6 +845,10 @@ export class GraphExecutionEngine
       fallbackUsed: boolean;
       nativeFeatures?: GraphNativeDriverFeatures;
       concurrency?: number;
+      observability?: GraphExecutionOptions["observability"];
+      replay?: boolean;
+      cacheLedger?: boolean;
+      pinning?: boolean;
     }
   >();
 
@@ -816,13 +967,57 @@ export class GraphExecutionEngine
    * before planning. Decorated `GraphWorkflowDefinition` objects are NOT
    * accepted — compile them with the §4.18 transition compiler first.
    *
+   * Admission resolves the workflow's execution selection once and routes the
+   * run to the selected backend. The resolved `observability`, `replay`,
+   * `cacheLedger`, and `pinning` selectors are propagated onto the effective
+   * options. Sub-workflow children launched with `inheritParentPinningGuard`
+   * then inherit the parent run's effective pinning safety constraints
+   * (top-level `pinning: false` and disabled native pin toggles) after their
+   * own admission, preserving independent driver selection. The applied
+   * selectors on the effective options are recorded under `metadata.execution`
+   * and passed to `options.onExecutionAdmitted`. Nested body documents (loop
+   * bodies and errorBoundary `try`/`catch`/`finally` bodies) that opt into
+   * `inheritParentExecution` receive the parent run's effective observability,
+   * replay, cacheLedger, and pinning options — not only the parent's
+   * `settings.execution` selection. When `options.onExecutionAdmitted` is
+   * supplied it receives the admission record once for the admitted run
+   * (including independently admitted sub-workflow children, but not inherited
+   * nested bodies); `GraphRunExecutor` uses it to persist the run's effective
+   * engine id. Execution metadata returned by the backend is merged with the
+   * admission metadata in the result.
+   *
+   * After planning, the engine runs a fail-closed pinning guard before any
+   * parent or child node executes. It walks the resolved plan recursively over
+   * nested loop bodies, errorBoundary `try`/`catch`/`finally` documents, and
+   * inline or `workflowId`-referenced `core.flow.executeSubWorkflow` child
+   * documents, covers both manifest-declared and document-declared pinnable
+   * metadata (`GraphPinningPolicy.canPin`), and fails with
+   * `GRAPH_DRIVER_FEATURE_UNSUPPORTED` when the request disables a pinning
+   * toggle (`pinning: false`, `nativeFeatures.pinning.reads: false`,
+   * `nativeFeatures.pinning.fingerprints: false`, or
+   * `nativeFeatures.pinning.writes: "off"`) while any pinnable node exists in
+   * that plan tree. Inline `workflow`/`workflowId` references are read through
+   * `graphNodeConfig` (metadata → parameters → state precedence, matching node
+   * hydration). Each sub-workflow child document's own `settings.execution`
+   * selection is resolved and its disabled pinning toggles are unioned with the
+   * inherited constraints; the child document is validated and planned before
+   * its nodes are checked. Referenced sub-workflows are resolved through
+   * `getWorkflow` at most once per guard walk; unresolvable references are
+   * skipped here so the node reports its own resolution failure when it
+   * executes.
+   *
    * @param document - The canonical workflow document to execute.
    * @param inputs - Workflow input values keyed by input port id.
    * @param options - Optional execution overrides (merged over the defaults).
    * @returns The complete execution result, including a `runId`, per-node
-   *   results, and workflow outputs (or the failure payload).
+   *   results, workflow outputs (or the failure payload), and
+   *   `metadata.execution` with the effective driver and applied selectors.
    * @throws {GraphDocumentValidationError} when the document fails the
    *   nine-stage validation gate (carries every structured issue).
+   * @throws {GraphExecutionError} with `GRAPH_DRIVER_FEATURE_UNSUPPORTED` when
+   *   the resolved plan tree (including nested loop, errorBoundary, and
+   *   sub-workflow child documents) contains pinnable nodes but a requested
+   *   pinning toggle disables the feature.
    */
   async execute(
     submitted: GraphWorkflowDocument,
@@ -882,12 +1077,43 @@ export class GraphExecutionEngine
       requestedEngineId = routing.requestedEngineId;
       driverFallbackUsed = routing.fallbackUsed;
       driverSource = parentExecution.source;
-      opts.nativeFeatures = parentExecution.nativeFeatures;
+      // An inherited parent execution carries the parent's effective native
+      // features, but a caller/default pin toggle disabled on the child must
+      // still win over the inherited values.
+      const parentRequestedPinToggles = graphPinningUnsupportedToggles(opts);
+      opts.nativeFeatures = applyDisabledGraphPinningToggles(
+        parentExecution.nativeFeatures,
+        parentRequestedPinToggles
+      );
       if (
         parentExecution.concurrency !== undefined &&
         opts.concurrency === undefined
       ) {
         opts.concurrency = parentExecution.concurrency;
+      }
+      if (parentExecution.observability !== undefined) {
+        opts.observability = parentExecution.observability;
+      } else if (executionSelection?.observability !== undefined) {
+        opts.observability = executionSelection.observability;
+      }
+      if (parentExecution.replay !== undefined) {
+        opts.replay = parentExecution.replay;
+      } else if (executionSelection?.replay !== undefined) {
+        opts.replay = executionSelection.replay;
+      }
+      if (parentExecution.cacheLedger !== undefined) {
+        opts.cacheLedger = parentExecution.cacheLedger;
+      } else if (executionSelection?.cacheLedger !== undefined) {
+        opts.cacheLedger = executionSelection.cacheLedger;
+      }
+      if (parentExecution.pinning !== undefined) {
+        // Fail-safe: an effective `pinning: false` from the caller or defaults
+        // is never overridden by a `true` inherited from the parent execution.
+        opts.pinning =
+          opts.pinning === false ? false : parentExecution.pinning;
+      } else if (executionSelection?.pinning !== undefined) {
+        opts.pinning =
+          opts.pinning === false ? false : executionSelection.pinning;
       }
     } else if (hasExecutionSelection) {
       executionSelection = await resolveGraphExecution({
@@ -907,26 +1133,88 @@ export class GraphExecutionEngine
       requestedEngineId = routing.requestedEngineId;
       driverFallbackUsed = routing.fallbackUsed;
       driverSource = executionSelection.source;
-      opts.nativeFeatures = executionSelection.nativeFeatures;
+      // Merge the admitted selection over the caller/default native features
+      // fail-safe, so disabled pin toggles from either source survive.
+      opts.nativeFeatures = mergeGraphNativeFeaturesFailSafe(
+        executionSelection.nativeFeatures,
+        opts.nativeFeatures
+      );
       if (executionSelection.concurrency !== undefined && opts.concurrency === undefined) {
         opts.concurrency = executionSelection.concurrency;
+      }
+      if (executionSelection.observability !== undefined) {
+        opts.observability = executionSelection.observability;
+      }
+      if (executionSelection.replay !== undefined) {
+        opts.replay = executionSelection.replay;
+      }
+      if (executionSelection.cacheLedger !== undefined) {
+        opts.cacheLedger = executionSelection.cacheLedger;
+      }
+      if (executionSelection.pinning !== undefined) {
+        // A document's `pinning: true` may only enable pinning when the
+        // effective caller/default selection has not already disabled it.
+        opts.pinning =
+          opts.pinning === false ? false : executionSelection.pinning;
       }
     }
     if (opts.concurrency === undefined) {
       opts.concurrency =
         opts.nativeFeatures?.scheduler.concurrency ?? GRAPH_DEFAULT_CONCURRENCY;
     }
+    if (
+      options.inheritParentPinningGuard === true &&
+      opts.parentRunId &&
+      !inheritedExecution
+    ) {
+      // Sub-workflow children keep their own admitted driver selection, then
+      // receive the parent run's disabled pinning constraints fail-safe.
+      this.applyParentPinningConstraints(opts);
+    }
+    const executionMetadata = {
+      requestedEngineId,
+      effectiveEngineId,
+      source: driverSource,
+      profile: executionSelection?.profile,
+      fallbackUsed: driverFallbackUsed,
+      ...(opts.observability !== undefined
+        ? { observability: opts.observability }
+        : {}),
+      ...(opts.replay !== undefined ? { replay: opts.replay } : {}),
+      ...(opts.cacheLedger !== undefined
+        ? { cacheLedger: opts.cacheLedger }
+        : {}),
+      ...(opts.pinning !== undefined ? { pinning: opts.pinning } : {}),
+    };
     // Record the requested/effective driver and source on the run.
     opts.metadata = {
       ...(opts.metadata ?? {}),
-      execution: {
+      execution: executionMetadata,
+    };
+    if (!inheritedExecution && opts.onExecutionAdmitted) {
+      await opts.onExecutionAdmitted({
+        runId,
+        workflowId: document.id || document.name,
         requestedEngineId,
         effectiveEngineId,
         source: driverSource,
-        profile: executionSelection?.profile,
         fallbackUsed: driverFallbackUsed,
-      },
-    };
+        ...(executionSelection?.profile !== undefined
+          ? { profile: executionSelection.profile }
+          : {}),
+        ...(opts.observability !== undefined
+          ? { observability: opts.observability }
+          : {}),
+        ...(opts.replay !== undefined ? { replay: opts.replay } : {}),
+        ...(opts.cacheLedger !== undefined
+          ? { cacheLedger: opts.cacheLedger }
+          : {}),
+        ...(opts.pinning !== undefined ? { pinning: opts.pinning } : {}),
+        ...(opts.concurrency !== undefined
+          ? { concurrency: opts.concurrency }
+          : {}),
+      });
+    }
 
     // Engine-requirement gate: the selected local driver never resolves or runs a
     // Mastra-owned kind. Checking the canonical document before catalogue
@@ -962,6 +1250,14 @@ export class GraphExecutionEngine
       ...(opts.concurrency !== undefined
         ? { concurrency: opts.concurrency }
         : {}),
+      ...(opts.observability !== undefined
+        ? { observability: opts.observability }
+        : {}),
+      ...(opts.replay !== undefined ? { replay: opts.replay } : {}),
+      ...(opts.cacheLedger !== undefined
+        ? { cacheLedger: opts.cacheLedger }
+        : {}),
+      ...(opts.pinning !== undefined ? { pinning: opts.pinning } : {}),
     });
     const eventFactory = new GraphExecutionEventFactory();
     const valueStore = createGraphValueRepository(this.valueAdapter);
@@ -982,8 +1278,8 @@ export class GraphExecutionEngine
 
     // Record the admission decision in one event (plus a fallback event and one
     // ignored-config event per ignored C2 key). Terminal/graph events stay on.
-    // A loop body inherits its parent selection instead of being admitted, so
-    // it emits no admission events of its own.
+    // A nested body (loop or errorBoundary body) inherits its parent selection
+    // instead of being admitted, so it emits no admission events of its own.
     if (!inheritedExecution && hasExecutionSelection) {
       await sink.emit({
         type: GraphExecutionEventType.DRIVER_SELECTED,
@@ -1084,6 +1380,27 @@ export class GraphExecutionEngine
 
     this.assertNotAborted(opts);
 
+    const pinningPolicy = new GraphPinningPolicy();
+    const pinningUnsupported = graphPinningUnsupportedToggles(opts);
+    const pinningViolation = await this.planTreePinningViolation(
+      plan,
+      pinningPolicy,
+      ctx,
+      pinningUnsupported,
+      0,
+      new WeakMap<GraphWorkflowDocument, Set<string>>(),
+      new Map<string, GraphWorkflowDocument | null>()
+    );
+    if (pinningViolation.length > 0) {
+      throw new GraphExecutionError(
+        `The native driver cannot honour the requested feature toggle(s): ${pinningViolation.join(
+          ", "
+        )}`,
+        "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+        { unsupported: pinningViolation }
+      );
+    }
+
     // Authorize the full workflow AND every planned node against the
     // authenticated principal before any node executes. A workflow/node that
     // declares namespaces fails closed when the principal holds none of them.
@@ -1129,10 +1446,27 @@ export class GraphExecutionEngine
       payload: { layers: plan.layers.length, nodes: plan.nodes.length },
     });
 
-    return await selectedBackend.execute(
+    const result = await selectedBackend.execute(
       { document, plan, inputs, options: opts, events: sink },
       ...args
     );
+    const backendMetadata =
+      result.metadata && typeof result.metadata === "object"
+        ? result.metadata
+        : {};
+    const previousExecution =
+      backendMetadata["execution"] &&
+      typeof backendMetadata["execution"] === "object" &&
+      !Array.isArray(backendMetadata["execution"])
+        ? (backendMetadata["execution"] as Record<string, unknown>)
+        : {};
+    return {
+      ...result,
+      metadata: {
+        ...backendMetadata,
+        execution: { ...previousExecution, ...executionMetadata },
+      },
+    };
     } finally {
       this.releaseExecutionBudget(runId);
       this.binaryRunIds.delete(runId);
@@ -1324,6 +1658,54 @@ export class GraphExecutionEngine
    */
   get backend(): GraphExecutionBackend {
     return this.client.backend;
+  }
+
+  /**
+   * The deployment default execution driver id (`GRAPH_BACKEND_ENGINE`) resolved
+   * at initialization.
+   *
+   * @returns {GraphConfiguredDriverId} The default driver id.
+   */
+  get defaultEngineId(): GraphConfiguredDriverId {
+    return this.client.defaultEngineId;
+  }
+
+  /**
+   * Finds the execution backend registered for a driver id.
+   *
+   * @description Checks the engine's registered driver map first and falls back
+   * to the deployment default backend when `driverId` matches the default
+   * engine id.
+   * @param {string} driverId - The driver id to look up.
+   * @returns {GraphExecutionBackend | undefined} The matching backend, or
+   * `undefined` when the id is not routable through this engine.
+   */
+  backendForDriver(driverId: string): GraphExecutionBackend | undefined {
+    const direct = this.client.drivers.get(driverId);
+    if (direct) return direct;
+    return driverId === this.client.defaultEngineId
+      ? this.client.backend
+      : undefined;
+  }
+
+  /**
+   * Resolves the driver id a backend instance is registered under.
+   *
+   * @description Searches the engine's registered driver map first and falls
+   * back to the deployment default id for the default backend. Used by
+   * `GraphRunService` to verify a resumed run stays on the driver that admitted
+   * it.
+   * @param {GraphExecutionBackend} backend - The backend instance to identify.
+   * @returns {string | undefined} The registered driver id, or `undefined` when
+   * the backend is not routable through this engine.
+   */
+  driverIdOf(backend: GraphExecutionBackend): string | undefined {
+    for (const [driverId, registered] of this.client.drivers) {
+      if (registered === backend) return driverId;
+    }
+    return backend === this.client.backend
+      ? this.client.defaultEngineId
+      : undefined;
   }
 
   /**
@@ -1737,12 +2119,201 @@ export class GraphExecutionEngine
   }
 
   /**
-   * Merges default options with the given options.
+   * Propagates a parent run's effective pinning safety constraints onto a
+   * sub-workflow child's options while leaving the child's own driver selection
+   * untouched. A parent-level top-level `pinning: false` or disabled native
+   * pin toggles (`reads: false`, `fingerprints: false`, `writes: "off"`) are
+   * applied after the child resolves its own admission selection, when the
+   * child opts in with `inheritParentPinningGuard` and was not already admitted
+   * as an inherited parent execution. Only the parent's disabled toggles are
+   * forced; any other child native feature settings are preserved by merging
+   * into the child's existing `nativeFeatures.pinning` configuration.
+   *
+   * @param opts - The child run options to constrain in place.
+   */
+  private applyParentPinningConstraints(opts: GraphExecutionOptions): void {
+    if (!opts.parentRunId) return;
+    const parent = this.runExecutions.get(opts.parentRunId);
+    if (!parent) return;
+    if (parent.pinning === false) opts.pinning = false;
+    const parentPinning = parent.nativeFeatures?.pinning;
+    if (!parentPinning) return;
+    const unsupported: string[] = [];
+    if (parentPinning.reads === false) unsupported.push("pinning.reads");
+    if (parentPinning.fingerprints === false) {
+      unsupported.push("pinning.fingerprints");
+    }
+    if (parentPinning.writes === "off") unsupported.push("pinning.writes");
+    opts.nativeFeatures = applyDisabledGraphPinningToggles(
+      opts.nativeFeatures,
+      unsupported
+    );
+  }
+
+  /**
+   * Returns the pinning toggles whose request cannot be honoured by a node in
+   * the planned workflow tree. Traverses loop bodies, errorBoundary `try`,
+   * `catch`, and `finally` bodies, and inline or `workflowId`-referenced
+   * `core.flow.executeSubWorkflow` child documents (reading node configuration
+   * through `graphNodeConfig` so metadata → parameters → state precedence matches
+   * execution). For each sub-workflow child, the child's own
+   * `settings.execution` selector is resolved and its disabled pinning toggles
+   * are unioned with the inherited constraints before the child document is
+   * validated, planned, and checked with `GraphPinningPolicy.canPin`, so a
+   * disabled child selector fails before any parent or child node runs.
+   *
+   * @param plan - The resolved execution plan to inspect.
+   * @param policy - The pinning policy used to classify each planned node.
+   * @param ctx - Context forwarded to nested document validation and workflow
+   *   lookup.
+   * @param inheritedUnsupported - Pinning toggles disabled for this document.
+   * @param depth - Current nesting depth, used for validation recursion.
+   * @param visited - Documents already inspected for a given toggle signature.
+   * @param workflowDocuments - Cache of resolved referenced workflow documents.
+   * @returns The unsupported toggles when a pinnable node is reachable, else `[]`.
+   * @throws {GraphDocumentValidationError} When a nested body document fails
+   *   validation.
+   * @throws {GraphExecutionError} With `GRAPH_DRIVER_FEATURE_UNSUPPORTED` when a
+   *   sub-workflow child's own execution selection cannot disable pinning for a
+   *   document that declares pinnable nodes.
+   */
+  private async planTreePinningViolation(
+    plan: GraphExecutionPlan,
+    policy: GraphPinningPolicy,
+    ctx: Context,
+    inheritedUnsupported: readonly string[],
+    depth: number,
+    visited: WeakMap<GraphWorkflowDocument, Set<string>>,
+    workflowDocuments: Map<string, GraphWorkflowDocument | null>
+  ): Promise<string[]> {
+    for (const node of plan.nodes) {
+      if (inheritedUnsupported.length > 0 && policy.canPin(node)) {
+        return [...inheritedUnsupported];
+      }
+    }
+    for (const node of plan.nodes) {
+      const instance = node.instance;
+      const bodies: Array<{
+        document: GraphWorkflowDocument;
+        isSubWorkflow: boolean;
+      }> = [];
+      for (const body of [
+        instance.loop?.body,
+        instance.errorBoundary?.try,
+        instance.errorBoundary?.catch,
+        instance.errorBoundary?.finally,
+      ]) {
+        if (body) bodies.push({ document: body, isSubWorkflow: false });
+      }
+      if (instance.kind === "core.flow.executeSubWorkflow") {
+        const config = graphNodeConfig(instance) ?? {};
+        const inlineWorkflow = config["workflow"];
+        if (isGraphWorkflowDocumentShape(inlineWorkflow)) {
+          bodies.push({
+            document: inlineWorkflow as unknown as GraphWorkflowDocument,
+            isSubWorkflow: true,
+          });
+        }
+        const workflowId = config["workflowId"];
+        if (typeof workflowId === "string" && workflowId.length > 0) {
+          let resolved: GraphWorkflowDocument | null;
+          if (workflowDocuments.has(workflowId)) {
+            resolved = workflowDocuments.get(workflowId) ?? null;
+          } else {
+            try {
+              resolved = await this.getWorkflow(workflowId, ctx);
+            } catch {
+              // An unresolvable referenced workflow fails when the node executes;
+              // the guard inspects every document it can resolve.
+              resolved = null;
+            }
+            workflowDocuments.set(workflowId, resolved ?? null);
+          }
+          if (resolved) {
+            bodies.push({ document: resolved, isSubWorkflow: true });
+          }
+        }
+      }
+      for (const { document: body, isSubWorkflow } of bodies) {
+        let effectiveUnsupported = [...inheritedUnsupported];
+        if (isSubWorkflow && body.settings?.["execution"] !== undefined) {
+          try {
+            const selection = await resolveGraphExecution({
+              document: body,
+              workflowId: body.id || body.name,
+              deploymentDefault: this.client.defaultEngineId,
+              env: typeof process !== "undefined" ? process.env : {},
+              ...(this.config?.executionResolverTimeoutMs !== undefined
+                ? { timeoutMs: this.config.executionResolverTimeoutMs }
+                : {}),
+            });
+            effectiveUnsupported = mergeGraphPinningUnsupported(
+              effectiveUnsupported,
+              graphPinningUnsupportedToggles({
+                pinning: selection.pinning,
+                nativeFeatures: selection.nativeFeatures,
+              })
+            );
+          } catch (error) {
+            if (
+              error instanceof GraphExecutionError &&
+              error.graphCode === "GRAPH_DRIVER_FEATURE_UNSUPPORTED"
+            ) {
+              throw error;
+            }
+          }
+        }
+        const signature = effectiveUnsupported.join(",");
+        let signatures = visited.get(body);
+        if (!signatures) {
+          signatures = new Set<string>();
+          visited.set(body, signatures);
+        }
+        if (signatures.has(signature)) continue;
+        signatures.add(signature);
+        const validation = await this.documentValidator.validate(
+          body,
+          depth + 1,
+          ctx
+        );
+        if (!validation.valid || !validation.resolved) {
+          throw new GraphDocumentValidationError(
+            `Graph workflow document '${body.id}' failed validation with ${validation.issues.length} issue(s)`,
+            validation.issues
+          );
+        }
+        const nestedPlan = await this.planner.plan(validation.resolved);
+        const violation = await this.planTreePinningViolation(
+          nestedPlan,
+          policy,
+          ctx,
+          effectiveUnsupported,
+          depth + 1,
+          visited,
+          workflowDocuments
+        );
+        if (violation.length > 0) return violation;
+      }
+    }
+    return [];
+  }
+
+  /**
+   * Merges default options with the given options fail-safe.
+   *
+   * @description Applies the supplied options over the engine defaults, but a
+   * default-level `pinning: false` is forced onto the result and native
+   * feature bags are merged with {@link mergeGraphNativeFeaturesFailSafe} so
+   * disabled pin toggles from either `defaultOptions` or the caller survive a
+   * later `true`/enabled override.
+   * @param options - The caller-supplied execution options.
+   * @returns The merged execution options.
    */
   private mergeOptions(
     options: GraphExecutionOptions
   ): GraphExecutionOptions {
-    return {
+    const defaults = this.defaultOptions;
+    const merged: GraphExecutionOptions = {
       failFast: true,
       validateInputs: true,
       validateOutputs: true,
@@ -1752,9 +2323,17 @@ export class GraphExecutionEngine
       writeThroughCache: false,
       path: [],
       metadata: {},
-      ...this.defaultOptions,
+      ...defaults,
       ...options,
     };
+    if (defaults.pinning === false) merged.pinning = false;
+    if (defaults.nativeFeatures || options.nativeFeatures) {
+      merged.nativeFeatures = mergeGraphNativeFeaturesFailSafe(
+        defaults.nativeFeatures,
+        options.nativeFeatures
+      );
+    }
+    return merged;
   }
 
   private assertNotAborted(opts: GraphExecutionOptions): void {

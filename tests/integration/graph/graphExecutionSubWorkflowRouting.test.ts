@@ -6,10 +6,7 @@
  * declares driver B. A loop body, which is not a run, inherits the parent driver.
  */
 import { describe, it, expect, afterEach } from "@jest/globals";
-import type {
-  GraphBackendExecutionRequest,
-  GraphExecutionBackend,
-} from "../../../src/engine/execution/GraphExecutionBackend";
+import type { GraphBackendExecutionRequest } from "../../../src/engine/execution/GraphExecutionBackend";
 import { GraphExecutionBackendRegistry } from "../../../src/engine/execution/GraphExecutionBackendRegistry";
 import { LocalGraphExecutionBackend } from "../../../src/engine/execution/LocalGraphExecutionBackend";
 import { GraphExecutionEngine } from "../../../src/engine/execution/GraphExecutionEngine";
@@ -193,5 +190,46 @@ describe("sub-workflow boundary routing (SAA-4582 §2.5.7)", () => {
       });
     }
     expect(result.outputs.result).toEqual([1, 2]);
+  });
+
+  it("propagates the parent's resolved selectors to inherited loop-body executions", async () => {
+    const { engine, a, b } = await bootTwoLocalDrivers("driverB");
+    const parent = foreachParent(foreachBody());
+    parent.settings = {
+      execution: {
+        driver: "driverA",
+        observability: "off",
+        replay: false,
+        cacheLedger: false,
+        pinning: false,
+      } as never,
+    };
+
+    const result = await engine.execute(parent, { items: [1, 2] });
+
+    expect(result.status).toBe("succeeded");
+    expect(b.requests).toHaveLength(0);
+    const parentRequest = a.requests.find(
+      (request) => request.document.id === "foreach-parent"
+    );
+    const bodyRequests = a.requests.filter(
+      (request) => request.document.id === "foreach-body"
+    );
+    expect(parentRequest).toBeDefined();
+    expect(bodyRequests.length).toBeGreaterThanOrEqual(1);
+    for (const request of [parentRequest!, ...bodyRequests]) {
+      expect(request.options.observability).toEqual({ level: "off" });
+      expect(request.options.replay).toBe(false);
+      expect(request.options.cacheLedger).toBe(false);
+      expect(request.options.pinning).toBe(false);
+      expect(executionOf(request)).toMatchObject({
+        requestedEngineId: "driverA",
+        effectiveEngineId: "driverA",
+        observability: { level: "off" },
+        replay: false,
+        cacheLedger: false,
+        pinning: false,
+      });
+    }
   });
 });

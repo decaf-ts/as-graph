@@ -6,8 +6,9 @@
  * limits (concurrency buckets keyed by owner or caller key, timeout, event
  * payload size), fail-closed ownership scoping on every read, strict
  * owner-equality on the cancel write path (SAA-105 R3),
- * event-state auto-release after the replay window (SAA-595), and the
- * sequenced event stream the SSE controller replays.
+ * event-state auto-release after the replay window (SAA-595), the sequenced
+ * event stream the SSE controller replays, and fail-closed driver identity
+ * verification on resume (`GRAPH_DRIVER_RESUME_MISMATCH`).
  */
 import { NotFoundError, ValidationError } from "@decaf-ts/db-decorators";
 import { Context, type MaybeContextualArg } from "@decaf-ts/core";
@@ -128,16 +129,18 @@ const MAX_PRUNE_ROUNDS = 1000;
 /** Default period of the retention timer: one hour. */
 export const DEFAULT_GRAPH_RUN_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 
-/**
- * Run lifecycle service (DECAF-50 §4.16): creates, tracks, cancels, and
- * observes graph runs on top of a {@link GraphRunStore} and
- * {@link GraphRunEventStore}. Enforces per-caller run limits (concurrency
- * buckets keyed by owner or caller key, timeout, event payload size), scopes
- * every read to the owning user, authorizes cancellation by strict owner
- * equality (SAA-105 R3), auto-releases retained event state
- * after the configured replay window (SAA-595), and exposes the sequenced
- * event stream the SSE controller replays.
- */
+  /**
+   * Run lifecycle service (DECAF-50 §4.16): creates, tracks, cancels, resumes,
+   * and observes graph runs on top of a {@link GraphRunStore} and
+   * {@link GraphRunEventStore}. Enforces per-caller run limits (concurrency
+   * buckets keyed by owner or caller key, timeout, event payload size), scopes
+   * every read to the owning user, authorizes cancellation by strict owner
+   * equality (SAA-105 R3), auto-releases retained event state
+   * after the configured replay window (SAA-595), exposes the sequenced
+   * event stream the SSE controller replays, and verifies on resume that the
+   * run's recorded effective driver matches the resuming backend's driver id
+   * (fail-closed with `GRAPH_DRIVER_RESUME_MISMATCH`).
+   */
 export class GraphRunService {
   private readonly engine: GraphExecutionEngine;
   private readonly runStore: GraphRunStore;
@@ -815,7 +818,16 @@ export class GraphRunService {
    * the write path ({@link assertGraphResourceWriteOwnership}, SAA-105 R3), then
    * delegates to the active backend's optional SAA-196 `resume?()` extension and
    * audits the accepted resume through the event publisher (C18). A backend without
-   * the extension fails closed rather than silently no-op.
+   * the extension fails closed with `GRAPH_RESUME_UNSUPPORTED_BACKEND` before any
+   * driver-identity check, rather than silently no-op.
+   *
+   * After confirming the backend supports resume, the run's recorded
+   * `effectiveEngineId` (from the persisted column, or the legacy
+   * `result.metadata.execution.effectiveEngineId` fallback) must equal the
+   * driver id of the backend being resumed on (`GraphExecutionEngine.driverIdOf`,
+   * falling back to `defaultEngineId`). A missing or legacy-unrecorded id, or a
+   * mismatch, fails closed with `GRAPH_DRIVER_RESUME_MISMATCH` before the backend
+   * `resume` is called.
    *
    * C14: resume is exposed only through this service, behind the owner-equality
    * write gate — never from an HTTP route. The standing SAA-200 hardening rule
@@ -824,8 +836,10 @@ export class GraphRunService {
    *
    * @throws NotFoundError when no run exists for `runId`.
    * @throws ForbiddenError when the caller is not the run's recorded owner.
-   * @throws GraphExecutionError when the active backend does not support resume
-   *   or the backend rejects the resume.
+   * @throws GraphExecutionError `GRAPH_RESUME_UNSUPPORTED_BACKEND` when the
+   *   active backend does not support resume, `GRAPH_DRIVER_RESUME_MISMATCH`
+   *   when the recorded effective driver is missing or differs from the resuming
+   *   backend's driver, or when the backend rejects the resume.
    */
   async resumeRun(
     runId: string,
@@ -848,6 +862,29 @@ export class GraphRunService {
         }' does not support resume`,
         "GRAPH_RESUME_UNSUPPORTED_BACKEND",
         { runId }
+      );
+    }
+
+    const recordedEngineId = run.effectiveEngineId;
+    const resumingEngineId =
+      typeof this.engine.driverIdOf === "function"
+        ? this.engine.driverIdOf(backend)
+        : (this.engine as { defaultEngineId?: string }).defaultEngineId;
+    if (
+      !recordedEngineId ||
+      !resumingEngineId ||
+      recordedEngineId !== resumingEngineId
+    ) {
+      throw new GraphExecutionError(
+        `Graph run '${runId}' was admitted on driver '${
+          recordedEngineId ?? "unknown"
+        }' and cannot be resumed on driver '${resumingEngineId ?? "unknown"}'`,
+        "GRAPH_DRIVER_RESUME_MISMATCH",
+        {
+          runId,
+          recordedEngineId: recordedEngineId ?? null,
+          resumingEngineId: resumingEngineId ?? null,
+        }
       );
     }
 

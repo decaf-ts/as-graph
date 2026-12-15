@@ -34,6 +34,67 @@ function document(
   };
 }
 
+/** Builds a document with one pinnable (or explicitly non-pinnable) node. */
+function documentWithPinnableNode(
+  pinnable: unknown,
+  execution?: Record<string, unknown>,
+  id = "resolver-pinnable-wf"
+): GraphWorkflowDocument {
+  return documentWithPinnableNodes(
+    [pinnableNode(pinnable)],
+    execution,
+    id
+  );
+}
+
+/** Builds one test node, optionally carrying `@pinnable` metadata. */
+function pinnableNode(
+  pinnable?: unknown,
+  extra: Record<string, unknown> = {}
+): Record<string, unknown> {
+  return {
+    id: "pinnable",
+    kind: "test.pinnable",
+    parameters: {},
+    ...(pinnable === undefined ? {} : { metadata: { pinnable } }),
+    ...extra,
+  };
+}
+
+/** Builds a minimal nested workflow body with the given nodes. */
+function bodyDocument(
+  nodes: Array<Record<string, unknown>>,
+  id = "resolver-body-wf"
+): GraphWorkflowDocument {
+  return {
+    id,
+    name: id,
+    inputs: [],
+    outputs: [],
+    nodes,
+    edges: [],
+  } as unknown as GraphWorkflowDocument;
+}
+
+/** Builds a document whose top-level nodes are supplied directly. */
+function documentWithPinnableNodes(
+  nodes: Array<Record<string, unknown>>,
+  execution?: Record<string, unknown>,
+  id = "resolver-nested-pinnable-wf"
+): GraphWorkflowDocument {
+  return {
+    id,
+    name: id,
+    inputs: [],
+    outputs: [],
+    nodes,
+    edges: [],
+    ...(execution === undefined
+      ? {}
+      : { settings: { execution: execution as never } }),
+  } as unknown as GraphWorkflowDocument;
+}
+
 /** Registers a resolver config under `<id>:execution` and returns its document. */
 function resolverDocument(
   config: Record<string, unknown>,
@@ -354,6 +415,113 @@ describe("resolveGraphExecution (SAA-4582)", () => {
   });
 
   it.each([
+    ["off array", ["off"]],
+    ["sampled array", ["sampled"]],
+    ["full array", ["full"]],
+    ["number", 1],
+    ["boolean", true],
+  ])(
+    "rejects non-string/unaccepted observability literal (%s) with GRAPH_DRIVER_INVALID_SELECTOR",
+    async (_label, level) => {
+      await expect(
+        resolveGraphExecution({
+          document: document({ observability: level }),
+          deploymentDefault: DEPLOYMENT,
+        })
+      ).rejects.toMatchObject({
+        graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+        details: { observability: level },
+      });
+    }
+  );
+
+  it.each([
+    ["off array", ["off"]],
+    ["sampled array", ["sampled"]],
+    ["full array", ["full"]],
+    ["number", 1],
+    ["boolean", true],
+  ])(
+    "rejects non-string/unaccepted resolver-produced observability (%s) with GRAPH_DRIVER_INVALID_SELECTOR",
+    async (label, level) => {
+      const doc = resolverDocument(
+        { observability: () => level },
+        undefined,
+        `observability-resolver-${label.replace(/\s+/g, "-")}-wf`
+      );
+      await expect(
+        resolveGraphExecution({ document: doc, deploymentDefault: DEPLOYMENT })
+      ).rejects.toMatchObject({
+        graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+        details: { observability: level },
+      });
+    }
+  );
+
+  it.each([
+    ["string", "0.5"],
+    ["boolean", true],
+    ["NaN", Number.NaN],
+    ["positive infinity", Number.POSITIVE_INFINITY],
+    ["negative infinity", Number.NEGATIVE_INFINITY],
+    ["below zero", -0.01],
+    ["above one", 1.01],
+  ])(
+    "rejects invalid observabilitySampleRate (%s) with GRAPH_DRIVER_INVALID_SELECTOR",
+    async (_label, sampleRate) => {
+      await expect(
+        resolveGraphExecution({
+          document: document({
+            observability: "sampled",
+            observabilitySampleRate: sampleRate,
+          }),
+          deploymentDefault: DEPLOYMENT,
+        })
+      ).rejects.toMatchObject({ graphCode: "GRAPH_DRIVER_INVALID_SELECTOR" });
+    }
+  );
+
+  it("rejects an invalid resolver-produced observabilitySampleRate with GRAPH_DRIVER_INVALID_SELECTOR", async () => {
+    const doc = resolverDocument(
+      {
+        observability: "sampled",
+        observabilitySampleRate: () => 1.5,
+      },
+      undefined,
+      "observability-invalid-rate-resolver-wf"
+    );
+    await expect(
+      resolveGraphExecution({ document: doc, deploymentDefault: DEPLOYMENT })
+    ).rejects.toMatchObject({ graphCode: "GRAPH_DRIVER_INVALID_SELECTOR" });
+  });
+
+  it("validates observabilitySampleRate even when no observability level is declared", async () => {
+    await expect(
+      resolveGraphExecution({
+        document: document({ observabilitySampleRate: -0.5 }),
+        deploymentDefault: DEPLOYMENT,
+      })
+    ).rejects.toMatchObject({ graphCode: "GRAPH_DRIVER_INVALID_SELECTOR" });
+  });
+
+  it.each([0, 1])(
+    "accepts the boundary observabilitySampleRate %s",
+    async (sampleRate) => {
+      const selection = await resolveGraphExecution({
+        document: document({
+          observability: "sampled",
+          observabilitySampleRate: sampleRate,
+        }),
+        deploymentDefault: DEPLOYMENT,
+      });
+      expect(selection.observability).toEqual({
+        level: "sampled",
+        sampleRate,
+      });
+    }
+  );
+
+  it.each([
     ["zero", 0],
     ["negative", -3],
     ["NaN", Number.NaN],
@@ -534,6 +702,397 @@ describe("resolveGraphExecution (SAA-4582)", () => {
     expect(selection.pinning).toBe(true);
     expect(selection.fallbackUsed).toBe(true);
   });
+
+  it("fails closed with GRAPH_DRIVER_FEATURE_UNSUPPORTED when pinning is disabled on a document with pinnable nodes", async () => {
+    const doc = documentWithPinnableNode(
+      { enabled: true, strategy: "manual" },
+      { pinning: false },
+      "pinning-disabled-pinnable-wf"
+    );
+    await expect(
+      resolveGraphExecution({ document: doc, deploymentDefault: DEPLOYMENT })
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+      details: { unsupported: ["pinning"] },
+    });
+  });
+
+  it("resolves pinning false when the document declares no pinnable nodes", async () => {
+    const selection = await resolveGraphExecution({
+      document: documentWithPinnableNode(
+        undefined,
+        { pinning: false },
+        "pinning-disabled-no-pinnable-wf"
+      ),
+      deploymentDefault: DEPLOYMENT,
+    });
+    expect(selection.pinning).toBe(false);
+  });
+
+  it("resolves pinning false when the only node explicitly disables pinning", async () => {
+    const selection = await resolveGraphExecution({
+      document: documentWithPinnableNode(
+        { enabled: false, strategy: "manual" },
+        { pinning: false },
+        "pinning-disabled-explicit-wf"
+      ),
+      deploymentDefault: DEPLOYMENT,
+    });
+    expect(selection.pinning).toBe(false);
+  });
+
+  it("resolves pinning true when the document declares pinnable nodes", async () => {
+    const selection = await resolveGraphExecution({
+      document: documentWithPinnableNode(
+        { enabled: true, strategy: "manual" },
+        { pinning: true },
+        "pinning-enabled-pinnable-wf"
+      ),
+      deploymentDefault: DEPLOYMENT,
+    });
+    expect(selection.pinning).toBe(true);
+  });
+
+  it("fails closed when pinning is disabled and a top-level node has truthy non-object pinnable metadata", async () => {
+    const doc = documentWithPinnableNode(
+      true,
+      { pinning: false },
+      "pinning-disabled-truthy-pinnable-wf"
+    );
+    await expect(
+      resolveGraphExecution({ document: doc, deploymentDefault: DEPLOYMENT })
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+      details: { unsupported: ["pinning"] },
+    });
+  });
+
+  it("fails closed when pinning is disabled and a nested loop-body node is pinnable", async () => {
+    const doc = documentWithPinnableNodes(
+      [
+        pinnableNode(undefined, {
+          id: "loop",
+          loop: {
+            body: bodyDocument([
+              pinnableNode(
+                { enabled: true, strategy: "manual" },
+                { id: "nested-loop-pinnable" }
+              ),
+            ]),
+          },
+        }),
+      ],
+      { pinning: false },
+      "pinning-disabled-nested-loop-pinnable-wf"
+    );
+    await expect(
+      resolveGraphExecution({ document: doc, deploymentDefault: DEPLOYMENT })
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+      details: { unsupported: ["pinning"] },
+    });
+  });
+
+  it.each(["try", "catch", "finally"] as const)(
+    "fails closed when pinning is disabled and an errorBoundary %s node is pinnable",
+    async (branch) => {
+      const doc = documentWithPinnableNodes(
+        [
+          pinnableNode(undefined, {
+            id: "boundary",
+            errorBoundary: {
+              [branch]: bodyDocument([
+                pinnableNode(
+                  { enabled: true, strategy: "manual" },
+                  { id: `nested-${branch}-pinnable` }
+                ),
+              ]),
+            },
+          }),
+        ],
+        { pinning: false },
+        `pinning-disabled-boundary-${branch}-pinnable-wf`
+      );
+      await expect(
+        resolveGraphExecution({ document: doc, deploymentDefault: DEPLOYMENT })
+      ).rejects.toMatchObject({
+        graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+        details: { unsupported: ["pinning"] },
+      });
+    }
+  );
+
+  it("resolves pinning false when nested loop-body and boundary nodes are not pinnable", async () => {
+    const doc = documentWithPinnableNodes(
+      [
+        pinnableNode(undefined, {
+          id: "loop",
+          loop: {
+            body: bodyDocument([pinnableNode(undefined, { id: "plain-loop" })]),
+          },
+          errorBoundary: {
+            try: bodyDocument([pinnableNode(undefined, { id: "plain-try" })]),
+            catch: bodyDocument([pinnableNode(undefined, { id: "plain-catch" })]),
+            finally: bodyDocument([
+              pinnableNode(undefined, { id: "plain-finally" }),
+            ]),
+          },
+        }),
+      ],
+      { pinning: false },
+      "pinning-disabled-nested-plain-wf"
+    );
+    const selection = await resolveGraphExecution({
+      document: doc,
+      deploymentDefault: DEPLOYMENT,
+    });
+    expect(selection.pinning).toBe(false);
+  });
+
+  it.each([
+    ["enabled false", { enabled: false, strategy: "manual" }],
+    ["strategy disabled", { strategy: "disabled" }],
+  ])(
+    "resolves pinning false when the only nested loop-body node explicitly disables pinning (%s)",
+    async (label, pinnable) => {
+      const doc = documentWithPinnableNodes(
+        [
+          pinnableNode(undefined, {
+            id: "loop",
+            loop: {
+              body: bodyDocument([
+                pinnableNode(pinnable, { id: "nested-disabled-loop" }),
+              ]),
+            },
+          }),
+        ],
+        { pinning: false },
+        `pinning-disabled-nested-loop-${label.replace(/\s+/g, "-")}-wf`
+      );
+      const selection = await resolveGraphExecution({
+        document: doc,
+        deploymentDefault: DEPLOYMENT,
+      });
+      expect(selection.pinning).toBe(false);
+    }
+  );
+
+  it.each([
+    ["enabled false", { enabled: false, strategy: "manual" }],
+    ["strategy disabled", { strategy: "disabled" }],
+  ])(
+    "resolves pinning false when the only nested boundary node explicitly disables pinning (%s)",
+    async (label, pinnable) => {
+      const doc = documentWithPinnableNodes(
+        [
+          pinnableNode(undefined, {
+            id: "boundary",
+            errorBoundary: {
+              try: bodyDocument([
+                pinnableNode(pinnable, { id: "nested-disabled-try" }),
+              ]),
+            },
+          }),
+        ],
+        { pinning: false },
+        `pinning-disabled-nested-boundary-${label.replace(/\s+/g, "-")}-wf`
+      );
+      const selection = await resolveGraphExecution({
+        document: doc,
+        deploymentDefault: DEPLOYMENT,
+      });
+      expect(selection.pinning).toBe(false);
+    }
+  );
+
+  it("fails closed when pinning is disabled and an inline sub-workflow child has a pinnable node", async () => {
+    const inlineChild = bodyDocument(
+      [
+        pinnableNode(
+          { enabled: true, strategy: "manual" },
+          { id: "inline-subworkflow-pinnable" }
+        ),
+      ],
+      "resolver-inline-subworkflow-child-wf"
+    );
+    const doc = documentWithPinnableNodes(
+      [
+        pinnableNode(undefined, {
+          id: "sub",
+          kind: "core.flow.executeSubWorkflow",
+          parameters: { workflow: inlineChild },
+        }),
+      ],
+      { pinning: false },
+      "pinning-disabled-inline-subworkflow-pinnable-wf"
+    );
+    await expect(
+      resolveGraphExecution({ document: doc, deploymentDefault: DEPLOYMENT })
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+      details: { unsupported: ["pinning"] },
+    });
+  });
+
+  it("fails closed when pinning is disabled and a loop inside an inline sub-workflow child has a pinnable node", async () => {
+    const inlineChild = bodyDocument(
+      [
+        pinnableNode(undefined, {
+          id: "inner-loop",
+          loop: {
+            body: bodyDocument([
+              pinnableNode(
+                { enabled: true, strategy: "manual" },
+                { id: "inline-subworkflow-loop-pinnable" }
+              ),
+            ]),
+          },
+        }),
+      ],
+      "resolver-inline-subworkflow-loop-child-wf"
+    );
+    const doc = documentWithPinnableNodes(
+      [
+        pinnableNode(undefined, {
+          id: "sub",
+          kind: "core.flow.executeSubWorkflow",
+          parameters: { workflow: inlineChild },
+        }),
+      ],
+      { pinning: false },
+      "pinning-disabled-inline-subworkflow-loop-pinnable-wf"
+    );
+    await expect(
+      resolveGraphExecution({ document: doc, deploymentDefault: DEPLOYMENT })
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+      details: { unsupported: ["pinning"] },
+    });
+  });
+
+  it("resolves pinning false when an inline sub-workflow child has no pinnable nodes", async () => {
+    const inlineChild = bodyDocument(
+      [pinnableNode(undefined, { id: "inline-plain" })],
+      "resolver-inline-subworkflow-plain-child-wf"
+    );
+    const doc = documentWithPinnableNodes(
+      [
+        pinnableNode(undefined, {
+          id: "sub",
+          kind: "core.flow.executeSubWorkflow",
+          parameters: { workflow: inlineChild },
+        }),
+      ],
+      { pinning: false },
+      "pinning-disabled-inline-subworkflow-plain-wf"
+    );
+    const selection = await resolveGraphExecution({
+      document: doc,
+      deploymentDefault: DEPLOYMENT,
+    });
+    expect(selection.pinning).toBe(false);
+  });
+
+  it("guards against cycles while inspecting inline sub-workflow children", async () => {
+    const inlineChild = bodyDocument([], "resolver-inline-subworkflow-cycle-wf");
+    inlineChild.nodes.push(
+      pinnableNode(undefined, {
+        id: "self",
+        kind: "core.flow.executeSubWorkflow",
+        parameters: { workflow: inlineChild },
+      }) as never
+    );
+    const doc = documentWithPinnableNodes(
+      [
+        pinnableNode(undefined, {
+          id: "sub",
+          kind: "core.flow.executeSubWorkflow",
+          parameters: { workflow: inlineChild },
+        }),
+      ],
+      { pinning: false },
+      "pinning-disabled-inline-subworkflow-cycle-wf"
+    );
+    const selection = await resolveGraphExecution({
+      document: doc,
+      deploymentDefault: DEPLOYMENT,
+    });
+    expect(selection.pinning).toBe(false);
+  });
+
+  const booleanSelectors = ["replay", "cacheLedger", "pinning"] as const;
+  const invalidBooleanValues: Array<[string, unknown]> = [
+    ["string false", "false"],
+    ["zero", 0],
+    ["array true", ["true"]],
+  ];
+
+  for (const field of booleanSelectors) {
+    it.each(invalidBooleanValues)(
+      `rejects non-boolean literal ${field} selector (%s) with GRAPH_DRIVER_INVALID_SELECTOR`,
+      async (_label, value) => {
+        await expect(
+          resolveGraphExecution({
+            document: document(
+              { [field]: value },
+              `selector-${field}-invalid-literal-wf`
+            ),
+            deploymentDefault: DEPLOYMENT,
+          })
+        ).rejects.toMatchObject({
+          graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+          details: { [field]: value },
+        });
+      }
+    );
+
+    it.each(invalidBooleanValues)(
+      `rejects non-boolean resolver-produced ${field} selector (%s) with GRAPH_DRIVER_INVALID_SELECTOR`,
+      async (label, value) => {
+        const doc = resolverDocument(
+          { [field]: () => value },
+          undefined,
+          `selector-${field}-invalid-resolver-${label.replace(/\s+/g, "-")}-wf`
+        );
+        await expect(
+          resolveGraphExecution({ document: doc, deploymentDefault: DEPLOYMENT })
+        ).rejects.toMatchObject({
+          graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+          details: { [field]: value },
+        });
+      }
+    );
+
+    it.each([true, false])(
+      `resolves valid boolean literal ${field} selector %s`,
+      async (value) => {
+        const selection = await resolveGraphExecution({
+          document: document(
+            { [field]: value },
+            `selector-${field}-valid-literal-wf`
+          ),
+          deploymentDefault: DEPLOYMENT,
+        });
+        expect(selection[field]).toBe(value);
+      }
+    );
+
+    it.each([true, false])(
+      `resolves valid boolean resolver-produced ${field} selector %s`,
+      async (value) => {
+        const doc = resolverDocument(
+          { [field]: () => value },
+          undefined,
+          `selector-${field}-valid-resolver-${String(value)}-wf`
+        );
+        const selection = await resolveGraphExecution({
+          document: doc,
+          deploymentDefault: DEPLOYMENT,
+        });
+        expect(selection[field]).toBe(value);
+      }
+    );
+  }
 
   it("bounds a never-resolving concurrency resolver by the configured timeout and fails closed", async () => {
     const doc = resolverDocument({

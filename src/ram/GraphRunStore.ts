@@ -41,6 +41,7 @@ const RUN_COLUMNS = [
   "owner",
   "status",
   "documentFingerprint",
+  "effectiveEngineId",
   "result",
   "error",
   "startedAt",

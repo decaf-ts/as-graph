@@ -264,6 +264,70 @@ describe("engine admission routing (SAA-4582)", () => {
     expect(beta.calls).toHaveLength(0);
   });
 
+  it("invokes onExecutionAdmitted with resolved selectors and exposes driver identity helpers", async () => {
+    const { engine, alpha, beta } = await bootRoutedEngine();
+    expect(engine.defaultEngineId).toBe("alpha");
+    expect(engine.backendForDriver("alpha")).toBe(alpha);
+    expect(engine.backendForDriver("beta")).toBe(beta);
+    expect(engine.driverIdOf(alpha)).toBe("alpha");
+    expect(engine.driverIdOf(beta)).toBe("beta");
+    const stray = stubBackend();
+    expect(engine.backendForDriver("stray")).toBeUndefined();
+    expect(engine.driverIdOf(stray)).toBeUndefined();
+
+    const document = withExecution(linearDocument(), {
+      driver: "beta",
+      observability: "sampled",
+      observabilitySampleRate: 0.25,
+      replay: false,
+      cacheLedger: false,
+      pinning: false,
+    });
+    const admissions: Array<Record<string, unknown>> = [];
+    const result = await engine.execute(
+      document,
+      { a: 2, b: 3 },
+      {
+        runId: "admission-run-id",
+        onExecutionAdmitted: (record) => {
+          admissions.push(record as unknown as Record<string, unknown>);
+        },
+      }
+    );
+
+    expect(admissions).toHaveLength(1);
+    expect(admissions[0]).toMatchObject({
+      runId: "admission-run-id",
+      workflowId: "linear-wf",
+      requestedEngineId: "beta",
+      effectiveEngineId: "beta",
+      source: "decorator",
+      fallbackUsed: false,
+      profile: "native-balanced",
+      observability: { level: "sampled", sampleRate: 0.25 },
+      replay: false,
+      cacheLedger: false,
+      pinning: false,
+      concurrency: expect.any(Number),
+    });
+    expect(executionMetadata(result)).toMatchObject({
+      requestedEngineId: "beta",
+      effectiveEngineId: "beta",
+      observability: { level: "sampled", sampleRate: 0.25 },
+      replay: false,
+      cacheLedger: false,
+      pinning: false,
+    });
+    expect(beta.calls).toHaveLength(1);
+    expect(beta.calls[0].options.observability).toEqual({
+      level: "sampled",
+      sampleRate: 0.25,
+    });
+    expect(beta.calls[0].options.replay).toBe(false);
+    expect(beta.calls[0].options.cacheLedger).toBe(false);
+    expect(beta.calls[0].options.pinning).toBe(false);
+  });
+
   it("joins compile -> $resolver registry ref -> engine admission resolution end to end", async () => {
     const document = graphDecoratedWorkflowCompiler(
       E2EDriverSelectionWorkflow

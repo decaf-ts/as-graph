@@ -210,6 +210,7 @@ function graphRunHttpErrorOf(
 /**
  * Projects an engine-side {@link GraphRun} to its HTTP JSON shape via a
  * JSON round-trip (strips `undefined` members and engine-only references).
+ * The served record includes the run's `effectiveEngineId` when recorded.
  *
  * SAA-93 F1: the same payload projection the list path applies is applied
  * here too, so a caller cannot bypass the summary-only list projection by
@@ -237,7 +238,8 @@ function graphRunToHttp(
 /**
  * Projects a persisted {@link GraphRunModel} row to its HTTP serving shape
  * (SAA-76): carries the storage-derived members the engine {@link GraphRun}
- * does not have (`owner`, `inputs`), omits unset optional members, and
+ * does not have (`owner`, `inputs`), includes the persisted
+ * `effectiveEngineId` when present, omits unset optional members, and
  * formats every date through {@link toIsoDateString} so served dates are
  * true ISO-8601 strings.
  *
@@ -276,6 +278,9 @@ function graphRunModelToHttp(
     status: model.status,
     ...(model.documentFingerprint !== undefined
       ? { documentFingerprint: model.documentFingerprint }
+      : {}),
+    ...(model.effectiveEngineId !== undefined
+      ? { effectiveEngineId: model.effectiveEngineId }
       : {}),
     ...(includePayload && model.inputs !== undefined
       ? { inputs: model.inputs }
@@ -648,9 +653,10 @@ export class GraphRunController {
    * owner → `403`), then the persisted `GraphRunModel` rows for that workflow
    * are ownership-filtered and returned as their JSON rows. Each row carries
    * `runId`, `workflowId`, `owner`, `status`, `documentFingerprint`,
-   * `inputs`, `result`, `error`, `createdAt`, `updatedAt`, `startedAt` and
-   * `finishedAt` (dates as ISO strings; optional members are omitted when
-   * unset). The `inputs`/`result`/`error` payload members are served only
+   * `effectiveEngineId`, `inputs`, `result`, `error`, `createdAt`,
+   * `updatedAt`, `startedAt` and `finishedAt` (dates as ISO strings; optional
+   * members are omitted when unset). The `inputs`/`result`/`error` payload
+   * members are served only
    * for rows the caller owns (SAA-93 F1): a caller that may see an
    * owner-less row by the documented owner-less visibility contract but does
    * not own it receives the summary-only projection. Rows whose required
@@ -715,7 +721,8 @@ export class GraphRunController {
    *
    * The run's `result`/`error` payload is projected out for a caller that
    * does not own the run (SAA-93 F1): the summary-only projection the list
-   * path applies cannot be bypassed by reading the run by id.
+   * path applies cannot be bypassed by reading the run by id. The served
+   * record includes the run's `effectiveEngineId` when recorded.
    *
    * @param {string} runId - Run id path parameter.
    * @return {Promise<Record<string, unknown>>} The run's HTTP shape.

@@ -22,13 +22,18 @@ import { LangfuseExporter } from "@mastra/langfuse";
 import {
   Observability,
   DefaultObservabilityInstance,
+  SamplingStrategyType,
 } from "@mastra/observability";
+import { RequestContext } from "@mastra/core/request-context";
 import type { Logger } from "@decaf-ts/logging";
 import {
   DecafNodeObservabilityExporter,
   decafNodeOriginOf,
   GRAPH_MASTRA_OBSERVABILITY_RUNTIME_METHOD,
   MASTRA_DECAF_NODE_ORIGIN_KEY,
+  MASTRA_OBSERVABILITY_DISABLED_INSTANCE,
+  MASTRA_OBSERVABILITY_SELECTION_KEY,
+  mastraObservabilityEnabledOf,
   resolveMastraObservabilityConfig,
   wireMastraObservability,
 } from "../../../../src/mastra/MastraObservability";
@@ -481,6 +486,69 @@ describe("wireMastraObservability — exporter registration (SAA-836 O1)", () =>
     // exporter's concern, wiring is the layer's).
     const langfuse = registrations[0].exporter as { isDisabled: boolean };
     expect(langfuse.isDisabled).toBe(false);
+  });
+});
+
+describe("per-run observability selection (SAA-4626)", () => {
+  it("reads the per-run decision boolean from a RequestContext-like surface", () => {
+    expect(mastraObservabilityEnabledOf(undefined)).toBeUndefined();
+    expect(mastraObservabilityEnabledOf(null)).toBeUndefined();
+    expect(mastraObservabilityEnabledOf({})).toBeUndefined();
+    expect(
+      mastraObservabilityEnabledOf({
+        getRaw: (key: string) =>
+          key === MASTRA_OBSERVABILITY_SELECTION_KEY ? false : undefined,
+      })
+    ).toBe(false);
+    expect(
+      mastraObservabilityEnabledOf({
+        get: (key: string) =>
+          key === MASTRA_OBSERVABILITY_SELECTION_KEY ? true : undefined,
+      })
+    ).toBe(true);
+    expect(
+      mastraObservabilityEnabledOf({
+        getRaw: () => "false",
+      })
+    ).toBeUndefined();
+  });
+
+  it("routes a per-run false selection to the disabled instance and leaves true/absent on the default", async () => {
+    const { runtime, registrations } = fakeMastraNativeRuntime();
+    await wireMastraObservability(runtime, CREDENTIAL_ENV_BAG);
+    expect(registrations).toHaveLength(2);
+    const entrypoint = registrations[0].entrypoint as Observability;
+    expect(entrypoint).toBeInstanceOf(Observability);
+
+    const disabled = entrypoint.getInstance(
+      MASTRA_OBSERVABILITY_DISABLED_INSTANCE
+    ) as DefaultObservabilityInstance;
+    const defaultInstance = entrypoint.getDefaultInstance();
+    expect(disabled).toBeInstanceOf(DefaultObservabilityInstance);
+    expect(disabled).not.toBe(defaultInstance);
+    expect(
+      (disabled.getConfig() as { sampling?: { type?: string } }).sampling?.type
+    ).toBe(SamplingStrategyType.NEVER);
+    for (const exporter of disabled.getExporters()) {
+      expect(exporter).not.toBeInstanceOf(LangfuseExporter);
+      expect(exporter).not.toBeInstanceOf(DecafNodeObservabilityExporter);
+    }
+
+    const disabledContext = new RequestContext();
+    disabledContext.setRaw(MASTRA_OBSERVABILITY_SELECTION_KEY, false);
+    expect(
+      entrypoint.getSelectedInstance({ requestContext: disabledContext })
+    ).toBe(disabled);
+
+    const enabledContext = new RequestContext();
+    enabledContext.setRaw(MASTRA_OBSERVABILITY_SELECTION_KEY, true);
+    expect(
+      entrypoint.getSelectedInstance({ requestContext: enabledContext })
+    ).toBe(defaultInstance);
+    expect(entrypoint.getSelectedInstance({})).toBe(defaultInstance);
+    expect(entrypoint.getSelectedInstance({ requestContext: undefined })).toBe(
+      defaultInstance
+    );
   });
 });
 

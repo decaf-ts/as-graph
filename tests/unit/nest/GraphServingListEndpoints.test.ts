@@ -72,6 +72,7 @@ const RUN_ROW_KEYS = new Set([
   "owner",
   "status",
   "documentFingerprint",
+  "effectiveEngineId",
   "inputs",
   "result",
   "error",
@@ -224,6 +225,7 @@ describe("Graph serving list endpoints (SAA-76)", () => {
     expect(typeof row.runId).toBe("string");
     expect(typeof row.status).toBe("string");
     expect(typeof row.documentFingerprint).toBe("string");
+    expect(row.effectiveEngineId).toBe("local");
     expect(typeof row.result).toBe("object");
     expect(row.owner).toBeUndefined();
     expect(row.error).toBeUndefined();

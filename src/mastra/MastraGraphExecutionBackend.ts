@@ -18,10 +18,12 @@
  * (SAA-926 §6.3, see {@link recoverMastraRunHandle}).
  */
 import type { Context, MaybeContextualArg } from "@decaf-ts/core";
+import { RequestContext } from "@mastra/core/request-context";
 import { Logging } from "@decaf-ts/logging";
 import { NotFoundError } from "@decaf-ts/db-decorators";
 import type { GraphWorkflowDocument } from "../shared/graph/document/GraphWorkflowDocument";
 import { GraphExecutionEventType, GraphExecutionStatus } from "../shared/graph/constants";
+import { graphObservabilityEnabled } from "../shared/graph/execution";
 import type {
   GraphBackendExecutionRequest,
   GraphBackendWorkflowSummary,
@@ -94,6 +96,7 @@ import {
   evaluateMastraCodeCondition,
 } from "./MastraEngineNeutralStepHandlers";
 import {
+  MASTRA_OBSERVABILITY_SELECTION_KEY,
   wireMastraObservability,
   type MastraObservabilityHandle,
 } from "./MastraObservability";
@@ -714,6 +717,15 @@ export class MastraGraphExecutionBackend
    * and the gate is always released in the terminal `finally`. The returned
    * status comes from the event bridge's terminal workflow event, falling back
    * to the run result or stream status when the stream was not observed.
+   *
+   * Per-run selectors on the effective options are applied here: when
+   * `observability` is defined, its decision is evaluated deterministically by
+   * run id via {@link graphObservabilityEnabled} and passed to the run's Mastra
+   * `RequestContext` under {@link MASTRA_OBSERVABILITY_SELECTION_KEY};
+   * `replay: false` skips replay snapshot recording; `cacheLedger: false`
+   * skips cache ledger recording; and `pinning: false` skips building the pin
+   * context (no pin reads or writes). Undefined selectors preserve the
+   * existing behaviour.
    * @param {GraphBackendExecutionRequest} request - The resolved document, plan,
    * inputs, effective options, and frame-bound event sink.
    * @param {...MaybeContextualArg<Context>} args - Forwarded contextual arguments
@@ -770,7 +782,7 @@ export class MastraGraphExecutionBackend
     // recorded, matching the pre-P1-03 behaviour for plan-less callers.
     const plan = request.plan as GraphExecutionPlan | undefined;
     const pinningContext: MastraPinningRunContext | undefined =
-      pinStore && plan
+      pinStore && plan && request.options?.pinning !== false
         ? {
           runId,
           workflowId: request.document.id,
@@ -806,7 +818,9 @@ export class MastraGraphExecutionBackend
     // SAA-836 O1: record the cache ledger entry and atomically invalidate
     // stale entries for this document (gate A: recompilation only on
     // document change). Never fails the run.
-    await this.recordCacheLedger(compiled, request.document.id);
+    if (request.options?.cacheLedger !== false) {
+      await this.recordCacheLedger(compiled, request.document.id);
+    }
 
     // SAA-836 O1: bind the compiled workflow to the wired runtime before the
     // run starts, so the run executes under the mastra engine's own
@@ -849,8 +863,17 @@ export class MastraGraphExecutionBackend
     const signal = request.options?.abortSignal;
     try {
       const run = await workflow.createRun({ runId });
+      let requestContext: RequestContext | undefined;
+      if (request.options?.observability !== undefined) {
+        requestContext = new RequestContext();
+        requestContext.setRaw(
+          MASTRA_OBSERVABILITY_SELECTION_KEY,
+          graphObservabilityEnabled(request.options.observability, runId)
+        );
+      }
       const stream = await run.stream({
         inputData: request.inputs,
+        ...(requestContext ? { requestContext } : {}),
         ...(signal ? { abortSignal: signal } : {}),
       });
       const execution = (async (): Promise<void> => {
@@ -889,13 +912,15 @@ export class MastraGraphExecutionBackend
 
     // SAA-836 O1: persist a versioned replay snapshot of the terminal
     // outcome (replays layer) before the frame closes. Never fails the run.
-    await this.recordReplaySnapshot({
-      runId,
-      workflowId: request.document.id,
-      documentFingerprint: compiled.fingerprint,
-      status,
-      resolvedRunOutput,
-    });
+    if (request.options?.replay !== false) {
+      await this.recordReplaySnapshot({
+        runId,
+        workflowId: request.document.id,
+        documentFingerprint: compiled.fingerprint,
+        status,
+        resolvedRunOutput,
+      });
+    }
 
     // The compiled workflow's final mapping produces the document's workflow
     // outputs. Record them on the frame, or the run result would report only

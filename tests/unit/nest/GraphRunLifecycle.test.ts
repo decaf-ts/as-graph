@@ -198,6 +198,7 @@ describe("GraphRunLifecycle (§4.19 nest row, SAA-516)", () => {
     expect(run.status).toBe("succeeded");
     expect(run.result?.outputs.result).toBe(14); // (3 + 4) * 2
     expect(run.documentFingerprint).toBe(graphRunDocumentFingerprint(doc));
+    expect(run.effectiveEngineId).toBe("local");
 
     const statusRes = await api().get(`/graph/runs/${res.body.runId}`);
     expect(statusRes.status).toBe(200);
@@ -206,6 +207,7 @@ describe("GraphRunLifecycle (§4.19 nest row, SAA-516)", () => {
     expect(statusRes.body.documentFingerprint).toBe(
       graphRunDocumentFingerprint(doc)
     );
+    expect(statusRes.body.effectiveEngineId).toBe("local");
   });
 
   it("4. run by saved workflowId (PUT /graph/workflows/{id} first) executes to completion", async () => {

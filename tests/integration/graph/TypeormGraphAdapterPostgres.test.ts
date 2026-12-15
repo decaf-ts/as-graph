@@ -180,6 +180,7 @@ live("TypeormGraphAdapter on live Postgres (SAA-926 §6.4)", () => {
         owner: "tester",
         status: "running",
         documentFingerprint: "sha256:deadbeef",
+        effectiveEngineId: "local",
         inputs: { prompt: "hello", nested: { count: 2 } },
         createdAt,
         startedAt: createdAt,
@@ -188,15 +189,18 @@ live("TypeormGraphAdapter on live Postgres (SAA-926 §6.4)", () => {
 
     const read = await repository.read(runId);
     expect(read.status).toBe("running");
+    expect(read.effectiveEngineId).toBe("local");
     expect(read.inputs).toEqual({ prompt: "hello", nested: { count: 2 } });
 
     read.status = "succeeded";
+    read.effectiveEngineId = "mastra";
     read.result = { out: { ok: true }, approved: true };
     read.finishedAt = new Date();
     await repository.update(read);
 
     const updated = await repository.read(runId);
     expect(updated.status).toBe("succeeded");
+    expect(updated.effectiveEngineId).toBe("mastra");
     expect(updated.result).toEqual({ out: { ok: true }, approved: true });
   });
 
