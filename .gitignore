@@ -30,6 +30,7 @@
 !.gitkeep
 /.saa*
 /n8n
+/comfyui
 # User-supplied provider credentials (SAA-836 S1, gate C) — never commit
 /.env.secret
 /.env
