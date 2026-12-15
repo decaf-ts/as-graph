@@ -10,10 +10,12 @@ import type { GraphWorkflowDocument } from "../../../src/shared/graph";
 import {
   DEFAULT_GRAPH_NATIVE_FEATURES,
   GRAPH_EXECUTION_RESOLVER_KEY,
+  GRAPH_MAX_NODE_CONCURRENCY,
   GraphExecutionResolverRegistry,
 } from "../../../src/shared/graph";
 import {
   GRAPH_EXECUTION_RESOLVER_TIMEOUT_MS,
+  GRAPH_MAX_NODE_CONCURRENCY as RESOLVER_GRAPH_MAX_NODE_CONCURRENCY,
   resolveGraphExecution,
 } from "../../../src/engine/execution/GraphExecutionResolver";
 
@@ -191,17 +193,101 @@ describe("resolveGraphExecution (SAA-4582)", () => {
     }
   });
 
-  it("resolves a persisted snapshot when the workflow class is not loaded", async () => {
+  it("rejects an unregistered resolver reference with GRAPH_DRIVER_INVALID_SELECTOR instead of falling back to the snapshot", async () => {
+    await expect(
+      resolveGraphExecution({
+        document: document({
+          [GRAPH_EXECUTION_RESOLVER_KEY]: "not-loaded-wf:execution",
+          snapshot: { driver: "dagster", profile: "native-throughput" },
+        }),
+        deploymentDefault: DEPLOYMENT,
+      })
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+      details: { resolver: "not-loaded-wf:execution", reason: "unregistered" },
+    });
+  });
+
+  it.each([
+    ["number", 42],
+    ["null", null],
+    ["object", { ref: "resolver-wf:execution" }],
+    ["empty string", ""],
+    ["whitespace", "   "],
+  ])(
+    "rejects a malformed $resolver reference (%s) with GRAPH_DRIVER_INVALID_SELECTOR",
+    async (_label, ref) => {
+      await expect(
+        resolveGraphExecution({
+          document: document(
+            {
+              [GRAPH_EXECUTION_RESOLVER_KEY]: ref,
+              snapshot: { driver: "dagster" },
+            },
+            "malformed-resolver-wf"
+          ),
+          deploymentDefault: DEPLOYMENT,
+        })
+      ).rejects.toMatchObject({
+        graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+        details: { reason: "malformed" },
+      });
+    }
+  );
+
+  it("rejects a cross-workflow spoofed $resolver reference with GRAPH_DRIVER_INVALID_SELECTOR", async () => {
+    const ref = GraphExecutionResolverRegistry.refFor("owner-wf");
+    GraphExecutionResolverRegistry.register(
+      ref,
+      { driver: "dagster" },
+      "owner-wf"
+    );
+    const spoofed = document(
+      {
+        [GRAPH_EXECUTION_RESOLVER_KEY]: ref,
+        snapshot: { driver: "mastra" },
+      },
+      "victim-wf"
+    );
+    await expect(
+      resolveGraphExecution({ document: spoofed, deploymentDefault: DEPLOYMENT })
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+      details: {
+        resolver: ref,
+        owner: "owner-wf",
+        reason: "workflow-mismatch",
+      },
+    });
+  });
+
+  it("binds a resolver registered without an explicit owner to the reference tag prefix", async () => {
+    const ref = GraphExecutionResolverRegistry.refFor("prefix-bound-wf");
+    GraphExecutionResolverRegistry.register(ref, { driver: "mastra" });
+    expect(GraphExecutionResolverRegistry.ownerOf(ref)).toBe("prefix-bound-wf");
     const selection = await resolveGraphExecution({
-      document: document({
-        [GRAPH_EXECUTION_RESOLVER_KEY]: "not-loaded-wf:execution",
-        snapshot: { driver: "dagster", profile: "native-throughput" },
-      }),
+      document: document(
+        { [GRAPH_EXECUTION_RESOLVER_KEY]: ref },
+        "prefix-bound-wf"
+      ),
+      deploymentDefault: DEPLOYMENT,
+    });
+    expect(selection.requestedEngineId).toBe("mastra");
+    expect(selection.source).toBe("decorator");
+  });
+
+  it("resolves a valid workflow-bound resolver reference above a snapshot", async () => {
+    const doc = resolverDocument(
+      { driver: () => "dagster" },
+      { driver: "mastra" },
+      "valid-bound-ref-wf"
+    );
+    const selection = await resolveGraphExecution({
+      document: doc,
       deploymentDefault: DEPLOYMENT,
     });
     expect(selection.requestedEngineId).toBe("dagster");
-    expect(selection.source).toBe("snapshot");
-    expect(selection.profile).toBe("native-throughput");
+    expect(selection.source).toBe("decorator");
   });
 
   it("falls through a resolver that returns undefined with no snapshot to the deployment default", async () => {
@@ -246,6 +332,66 @@ describe("resolveGraphExecution (SAA-4582)", () => {
     expect(selection.source).toBe("deployment");
     expect(selection.fallbackUsed).toBe(true);
     expect(selection.fallback).toBe("default");
+  });
+
+  it.each([
+    ["literal loose", { fallback: "loose" }],
+    ["literal number", { fallback: 42 }],
+    ["literal null", { fallback: null }],
+  ])(
+    "rejects malformed %s fallback selector with GRAPH_DRIVER_INVALID_SELECTOR",
+    async (label, execution) => {
+      await expect(
+        resolveGraphExecution({
+          document: document(
+            execution,
+            `malformed-fallback-${label.replace(/\s+/g, "-")}-wf`
+          ),
+          deploymentDefault: DEPLOYMENT,
+        })
+      ).rejects.toMatchObject({
+        graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+        details: { fallback: execution.fallback },
+      });
+    }
+  );
+
+  it.each([
+    ["loose", "loose"],
+    ["number", 42],
+  ])(
+    "rejects resolver-produced malformed fallback (%s) with GRAPH_DRIVER_INVALID_SELECTOR",
+    async (label, value) => {
+      const doc = resolverDocument(
+        { fallback: () => value },
+        undefined,
+        `malformed-fallback-resolver-${label}-wf`
+      );
+      await expect(
+        resolveGraphExecution({ document: doc, deploymentDefault: DEPLOYMENT })
+      ).rejects.toMatchObject({
+        graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+        details: { fallback: value },
+      });
+    }
+  );
+
+  it("fails closed with GRAPH_DRIVER_RESOLVER_FAILED when the fallback resolver throws", async () => {
+    const doc = resolverDocument(
+      {
+        fallback: () => {
+          throw new Error("fallback boom");
+        },
+      },
+      undefined,
+      "fallback-throw-wf"
+    );
+    await expect(
+      resolveGraphExecution({ document: doc, deploymentDefault: DEPLOYMENT })
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_RESOLVER_FAILED",
+      details: { field: "fallback" },
+    });
   });
 
   it("bounds a never-resolving resolver by the configured timeout", async () => {
@@ -523,9 +669,13 @@ describe("resolveGraphExecution (SAA-4582)", () => {
 
   it.each([
     ["zero", 0],
+    ["fraction below one", 0.5],
     ["negative", -3],
     ["NaN", Number.NaN],
     ["infinite", Number.POSITIVE_INFINITY],
+    ["string", "2"],
+    ["null", null],
+    ["above cap", GRAPH_MAX_NODE_CONCURRENCY + 1],
   ])(
     "rejects invalid concurrency (%s) with GRAPH_DRIVER_INVALID_SELECTOR",
     async (_label, concurrency) => {
@@ -535,6 +685,218 @@ describe("resolveGraphExecution (SAA-4582)", () => {
           deploymentDefault: DEPLOYMENT,
         })
       ).rejects.toMatchObject({ graphCode: "GRAPH_DRIVER_INVALID_SELECTOR" });
+    }
+  );
+
+  it("re-exports the shared 64-node concurrency cap", () => {
+    expect(GRAPH_MAX_NODE_CONCURRENCY).toBe(64);
+    expect(RESOLVER_GRAPH_MAX_NODE_CONCURRENCY).toBe(
+      GRAPH_MAX_NODE_CONCURRENCY
+    );
+  });
+
+  it("accepts top-level concurrency at the cap and rejects cap+1 with GRAPH_DRIVER_INVALID_SELECTOR", async () => {
+    const accepted = await resolveGraphExecution({
+      document: document(
+        { concurrency: GRAPH_MAX_NODE_CONCURRENCY },
+        "concurrency-cap-wf"
+      ),
+      deploymentDefault: DEPLOYMENT,
+    });
+    expect(accepted.concurrency).toBe(GRAPH_MAX_NODE_CONCURRENCY);
+
+    await expect(
+      resolveGraphExecution({
+        document: document(
+          { concurrency: GRAPH_MAX_NODE_CONCURRENCY + 1 },
+          "concurrency-over-cap-wf"
+        ),
+        deploymentDefault: DEPLOYMENT,
+      })
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+      details: {
+        concurrency: GRAPH_MAX_NODE_CONCURRENCY + 1,
+        maxConcurrency: GRAPH_MAX_NODE_CONCURRENCY,
+      },
+    });
+  });
+
+  it("accepts native.scheduler.concurrency at the cap and rejects cap+1 with GRAPH_DRIVER_INVALID_SELECTOR", async () => {
+    const accepted = await resolveGraphExecution({
+      document: document(
+        { native: { scheduler: { concurrency: GRAPH_MAX_NODE_CONCURRENCY } } },
+        "scheduler-concurrency-cap-wf"
+      ),
+      deploymentDefault: DEPLOYMENT,
+    });
+    expect(accepted.nativeFeatures.scheduler.concurrency).toBe(
+      GRAPH_MAX_NODE_CONCURRENCY
+    );
+
+    await expect(
+      resolveGraphExecution({
+        document: document(
+          {
+            native: {
+              scheduler: { concurrency: GRAPH_MAX_NODE_CONCURRENCY + 1 },
+            },
+          },
+          "scheduler-concurrency-over-cap-wf"
+        ),
+        deploymentDefault: DEPLOYMENT,
+      })
+    ).rejects.toMatchObject({
+      graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+      details: {
+        selector: "scheduler.concurrency",
+        concurrency: GRAPH_MAX_NODE_CONCURRENCY + 1,
+        maxConcurrency: GRAPH_MAX_NODE_CONCURRENCY,
+      },
+    });
+  });
+
+  const malformedLiteralSelectors: Array<[string, Record<string, unknown>]> = [
+    ["driver number", { driver: 42 }],
+    ["driver null", { driver: null }],
+    ["driver empty", { driver: "" }],
+    ["profile number", { profile: 42 }],
+    ["profile null", { profile: null }],
+    ["profile unknown", { profile: "native-turbo" }],
+    ["observability null", { observability: null }],
+    ["observability number", { observability: 1 }],
+    ["observability unknown", { observability: "trace" }],
+    [
+      "observabilitySampleRate null",
+      { observability: "sampled", observabilitySampleRate: null },
+    ],
+    [
+      "observabilitySampleRate string",
+      { observability: "sampled", observabilitySampleRate: "0.5" },
+    ],
+    [
+      "observabilitySampleRate out of range",
+      { observability: "sampled", observabilitySampleRate: 1.5 },
+    ],
+    ["concurrency null", { concurrency: null }],
+    ["concurrency string", { concurrency: "2" }],
+    ["concurrency fraction below one", { concurrency: 0.5 }],
+    ["concurrency above cap", { concurrency: GRAPH_MAX_NODE_CONCURRENCY + 1 }],
+    ["replay null", { replay: null }],
+    ["replay string", { replay: "true" }],
+    ["cacheLedger null", { cacheLedger: null }],
+    ["cacheLedger number", { cacheLedger: 1 }],
+    ["pinning null", { pinning: null }],
+    ["pinning string", { pinning: "true" }],
+  ];
+
+  it.each(malformedLiteralSelectors)(
+    "rejects malformed literal %s with GRAPH_DRIVER_INVALID_SELECTOR under strict and fallback default",
+    async (label, execution) => {
+      for (const fallback of [undefined, "default"] as const) {
+        const suffix = fallback ?? "strict";
+        await expect(
+          resolveGraphExecution({
+            document: document(
+              { ...(fallback ? { fallback } : {}), ...execution },
+              `malformed-literal-${label.replace(/\s+/g, "-")}-${suffix}-wf`
+            ),
+            deploymentDefault: DEPLOYMENT,
+          })
+        ).rejects.toMatchObject({
+          graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+        });
+      }
+    }
+  );
+
+  it.each([
+    ["string", "native"],
+    ["array", []],
+    ["null", null],
+  ])(
+    "rejects non-object native literal (%s) with GRAPH_DRIVER_INVALID_SELECTOR",
+    async (label, native) => {
+      await expect(
+        resolveGraphExecution({
+          document: document(
+            { native },
+            `native-nonobject-literal-${label}-wf`
+          ),
+          deploymentDefault: DEPLOYMENT,
+        })
+      ).rejects.toMatchObject({ graphCode: "GRAPH_DRIVER_INVALID_SELECTOR" });
+    }
+  );
+
+  it.each([
+    ["string", "native"],
+    ["array", []],
+  ])(
+    "rejects non-object resolver-produced native (%s) with GRAPH_DRIVER_INVALID_SELECTOR",
+    async (label, native) => {
+      const doc = resolverDocument(
+        { native: () => native },
+        undefined,
+        `native-nonobject-resolver-${label}-wf`
+      );
+      await expect(
+        resolveGraphExecution({ document: doc, deploymentDefault: DEPLOYMENT })
+      ).rejects.toMatchObject({ graphCode: "GRAPH_DRIVER_INVALID_SELECTOR" });
+    }
+  );
+
+  it.each([
+    ["events string", { events: "off" }, "native.events"],
+    ["events array", { events: [] }, "native.events"],
+    ["scheduler null", { scheduler: null }, "native.scheduler"],
+    ["pinning number", { pinning: 1 }, "native.pinning"],
+    ["budget string", { budget: "true" }, "native.budget"],
+    ["budget number", { budget: 1 }, "native.budget"],
+  ])(
+    "rejects malformed native selector %s with GRAPH_DRIVER_INVALID_SELECTOR",
+    async (label, native, field) => {
+      await expect(
+        resolveGraphExecution({
+          document: document(
+            { native },
+            `native-malformed-section-${label.replace(/\s+/g, "-")}-wf`
+          ),
+          deploymentDefault: DEPLOYMENT,
+        })
+      ).rejects.toMatchObject({
+        graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+        details: { field },
+      });
+    }
+  );
+
+  it.each([
+    ["events.mode", { events: { mode: "bogus" } }],
+    ["events.edgeEvents", { events: { edgeEvents: "yes" } }],
+    ["events.coalesceWindowMs", { events: { coalesceWindowMs: -1 } }],
+    ["telemetry.spans", { telemetry: { spans: "false" } }],
+    ["telemetry.metrics", { telemetry: { metrics: 0 } }],
+    ["pinning.reads", { pinning: { reads: "no" } }],
+    ["pinning.writes", { pinning: { writes: "sometimes" } }],
+    ["scheduler.kind", { scheduler: { kind: "eager" } }],
+    ["scheduler.concurrency", { scheduler: { concurrency: 0 } }],
+    ["values.validateOutputs", { values: { validateOutputs: false } }],
+  ])(
+    "rejects invalid inner native field %s with GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+    async (key, native) => {
+      await expect(
+        resolveGraphExecution({
+          document: document(
+            { native },
+            `native-inner-field-${key.replace(/\./g, "-")}-wf`
+          ),
+          deploymentDefault: DEPLOYMENT,
+        })
+      ).rejects.toMatchObject({
+        graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+        details: { unsupported: expect.arrayContaining([key]) },
+      });
     }
   );
 

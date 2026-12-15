@@ -215,14 +215,32 @@ export class GraphWorkflowDocumentValidator {
   private readonly edgeValidator = new GraphEdgeInstanceValidator();
   private readonly connectionPolicyValidator = new GraphConnectionPolicyValidator();
   private readonly credentialValidator: GraphCredentialReferenceValidator;
+  /**
+   * Whether validation consults context-dependent collaborators (a
+   * `credentialAuthorizer` is configured) and therefore must be re-run on every
+   * execution instead of reusing a cached preparation result.
+   */
+  readonly contextDependent: boolean;
 
   constructor(private readonly options: GraphWorkflowDocumentValidatorOptions) {
+    this.contextDependent = options.credentialAuthorizer !== undefined;
     this.nodeValidator = new GraphNodeInstanceValidator(options.catalogue, {
       deploymentProjection: options.deploymentProjection === true,
     });
     this.credentialValidator = new GraphCredentialReferenceValidator(
       options.credentialAuthorizer
     );
+  }
+
+  /**
+   * Whether the engine may cache this validator's resolved result and plan per
+   * document instance across executions. `false` whenever validation depends on
+   * per-run context (any configured `credentialAuthorizer`).
+   *
+   * @returns {boolean} `true` when validation is context-independent and cacheable.
+   */
+  get cacheable(): boolean {
+    return !this.contextDependent;
   }
 
   /**

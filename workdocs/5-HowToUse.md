@@ -434,10 +434,19 @@ to the next precedence level.
 
 **Serialization.** Literal values are folded into `document.settings.execution`. A resolver-bearing
 config is registered in the process-local `GraphExecutionResolverRegistry` under the stable
-`<workflowTag>:execution` reference; the document stores only `{ "$resolver": "<ref>" }` plus a
-JSON-safe literal snapshot when one can be derived. No function or code string ever enters the
-canonical document. When the workflow class is not loaded in the process (for example after a
-restart), the persisted snapshot is used, then the deployment default.
+`<workflowTag>:execution` reference, **bound to the compiled document's workflow identity**; the
+document stores only `{ "$resolver": "<ref>" }` plus a JSON-safe literal snapshot when one can be
+derived. No function or code string ever enters the canonical document. At admission the reference
+must identify a config registered in the current process and owned by the admitting document's
+workflow identity: a malformed, cross-workflow, or unregistered reference fails closed with
+`GRAPH_DRIVER_INVALID_SELECTOR` and is **never** silently downgraded to the persisted literal
+snapshot. The snapshot is consulted only when the registered resolver returns `undefined`/`null`
+(and then falls through to the deployment default). Legitimate decorator-compiled workflows
+register their owning identity automatically. Workflow identity is self-asserted from the persisted
+document (`document.id`/`name`) and the registry owner binding is persisted-document data;
+out-of-band identity trust is the host's responsibility, and the blast radius is bounded because
+resolver output is still validated selectors and authorization validates the document's own
+namespaces/nodes.
 
 **Precedence** (highest first): per-run operator override (`engine.execute(document, inputs, { driver })`
 / `GraphExecutionOptions.driver`) → decorator resolver or literal → persisted literal snapshot →
@@ -446,6 +455,24 @@ deployment default (`GRAPH_BACKEND_ENGINE`, default `local`). The run records `r
 `result.metadata.execution`. A workflow that declares a selection or receives an override emits
 one `DRIVER_SELECTED` admission event, plus `DRIVER_FALLBACK_USED` / `CONFIG_IGNORED` as applicable;
 a workflow that opts into nothing keeps the deployment default and emits none.
+
+**Selector validation.** Every selector is validated before use and fails closed with
+`GRAPH_DRIVER_INVALID_SELECTOR` on a malformed literal or resolver-produced value: `driver` is a
+non-empty string (or `auto`), `profile` is `native-balanced | native-throughput`, `observability`
+is `off | sampled | full`, `observabilitySampleRate` is a finite number in `[0, 1]`, `concurrency`
+is a finite number in `[1, GRAPH_MAX_NODE_CONCURRENCY]`, `replay`/`cacheLedger`/`pinning` are
+booleans, and `native` is a plain object whose known sections are plain objects. `fallback` is
+resolved through the fail-closed selection path and must be exactly `strict` or `default`; a
+throwing `fallback` resolver fails `GRAPH_DRIVER_RESOLVER_FAILED` (it cannot downgrade the
+policy), and a malformed literal `fallback` fails `GRAPH_DRIVER_INVALID_SELECTOR` under both
+policies. Unsupported native C0/C1/C3 toggles keep failing
+`GRAPH_DRIVER_FEATURE_UNSUPPORTED`. Concurrency validation splits by source and never clamps:
+top-level `concurrency` accepts only a finite number in `[1, GRAPH_MAX_NODE_CONCURRENCY]`, so a
+non-number, non-finite, zero, negative, fractional-below-1 (e.g. `0.5`), or above-cap value fails
+`GRAPH_DRIVER_INVALID_SELECTOR`; `native.scheduler.concurrency` rejects a non-number, zero,
+negative, or non-finite value with `GRAPH_DRIVER_FEATURE_UNSUPPORTED`, rejects a finite value above
+`GRAPH_MAX_NODE_CONCURRENCY` (`64`) with `GRAPH_DRIVER_INVALID_SELECTOR`, and allows fractional
+values in `(0, 1)` to pass resolver admission and fail closed later in the engine/backend.
 
 **Applied per-workflow selectors.** `observability`, `observabilitySampleRate`, `replay`,
 `cacheLedger`, and the top-level `pinning` selector are resolved, validated, serialized, recorded
@@ -459,7 +486,10 @@ all-or-nothing run-level decision (no partial trace sampling) and applies where 
 supports observability:
 
 - Native/local: the decision gates per-node telemetry spans and duration metrics, combined with
-  the existing `native.telemetry` toggles. Top-level `pinning: false` suppresses pin reads and
+  the existing `native.telemetry` toggles. Those toggles are independent: `telemetry.spans: false`
+  disables only the `graph.node` span, `telemetry.metrics: false` disables only the
+  `graph_node_duration_seconds` metric, and `observability: "off"` disables both. Top-level
+  `pinning: false` suppresses pin reads and
   automatic pin writes. Pinning precedence is fail-closed: any explicit disabled source — caller
   `GraphExecutionOptions.pinning: false`, engine `defaultOptions.pinning: false`, or a document /
   environment `settings.execution` selector — resolves effective `pinning: false`; a document
@@ -514,6 +544,18 @@ effective selectors are recorded in each child's `result.metadata.execution`. Th
 is also rejected recursively with `GRAPH_DRIVER_INVALID_SELECTOR` if it contains unsafe prototype
 keys (`__proto__`, `constructor`, `prototype`) before admission resolution.
 
+**Preparation cache and stage-8 credentials.** The engine caches a document object's validation
+result and plan by object identity, guarded by a content fingerprint and catalogue revision, and
+disables that cache whenever the effective validator is context-dependent. `GraphWorkflowDocumentValidator`
+exposes an explicit `contextDependent`/`cacheable` signal, set whenever a `credentialAuthorizer` is
+configured — including one wired into a prebuilt `config.documentValidator` with no top-level
+`config.credentialAuthorizer`. An unknown or non-boolean `cacheable` signal also fails closed
+(cache disabled), so a custom or duck-typed `config.documentValidator` without an explicit
+`cacheable === true` never skips stage-8 credential re-checks on cache hits. A cached preparation
+therefore never bypasses stage-8 credential
+authorization: re-executing the same document object re-runs authorization and a revoked or
+mutated credential fails closed on the second run.
+
 **Native profiles.** The driver id stays `local`; `native` is its execution profile.
 `native-balanced` (default) preserves the existing local behaviour. `native-throughput` is the
 lean profile: `events.mode: "terminal"`, edge events off, `NODE_OUTPUT` payloads reduced to
@@ -524,13 +566,18 @@ off, and error-payload stacks omitted.
 is deep-merged over the profile preset, and the defaults preserve today's behaviour:
 
 - `events` (`DCFG-1…5`): `mode` (`full` | `coalesced` | `terminal`), `coalesceWindowMs`
-  (validated as non-negative finite; not yet applied to buffering), `edgeEvents`, `outputPayloads`
+  (**reserved/no-op, accepted-risk**: `DCFG-2` is validated as a finite non-negative number but is
+  not applied to event buffering; `coalesced` mode currently flushes at the layer boundary
+  regardless of this value), `edgeEvents`, `outputPayloads`
   (`full` | `capped` | `metadata`; any non-`full` value replaces `NODE_OUTPUT.outputs` with
   `outputsOmitted`/`outputKeys`), and `retainInResult` (`full` | `terminal` | `none`).
   `coalesced` drops intermediate `RUNNING`/`BLOCKED` node-state updates while keeping final
   states; `terminal` keeps terminal lifecycle events and node failures. These change
   emitted/retained events only, never node results or workflow outputs.
-- `telemetry` (`DCFG-6/7`): per-node spans and metrics (currently `spans: false` disables both).
+- `telemetry` (`DCFG-6/7`): per-node spans and metrics are gated independently —
+  `spans: false` disables only the `graph.node` span and `metrics: false` disables only the
+  `graph_node_duration_seconds` metric; both multiply with the run-level observability decision
+  (`observability: "off"` disables both).
 - `pinning` (`DCFG-8/9/10`): pin reads, dependency fingerprints, and pin writes (`auto` | `off`;
   `auto` honours a node's `automatic` pin strategy). `fingerprints: false` skips recursive
   dependency fingerprinting on pin reads; `writes: "off"` suppresses automatic pin writes. Disabled
@@ -547,7 +594,14 @@ is deep-merged over the profile preset, and the defaults preserve today's behavi
 - `scheduler` (`DCFG-11/12`): `kind: "layered"` (eager scheduling is not implemented and fails
   closed) and `concurrency`, the in-flight node ceiling. Effective run concurrency resolves as
   explicit caller option → engine `defaultOptions.concurrency` → inherited parent/loop selection →
-  `@config.concurrency` → `native.scheduler.concurrency` → default `4`.
+  `@config.concurrency` → `native.scheduler.concurrency` → default `4`. Top-level `concurrency`
+  accepts only a finite number in `[1, GRAPH_MAX_NODE_CONCURRENCY]` (non-number, non-finite, zero,
+  negative, fractional below `1`, or above-cap fails `GRAPH_DRIVER_INVALID_SELECTOR`);
+  `native.scheduler.concurrency` rejects non-number, zero, negative, or non-finite values with
+  `GRAPH_DRIVER_FEATURE_UNSUPPORTED`, finite values above `GRAPH_MAX_NODE_CONCURRENCY` (`64`) with
+  `GRAPH_DRIVER_INVALID_SELECTOR`, and lets fractional values in `(0, 1)` pass resolver admission
+  to fail closed later in the engine/backend. Values are never clamped, and the local scheduler
+  enforces the same fail-closed cap.
 - `checkpoint` (`DCFG-13`): `mode: "none"` only; mid-run checkpointing fails closed.
 - `logging.runLogger` (`DCFG-15`, `false` returns a shared non-forwarding logger),
   `plan.cache` (`DCFG-16`, default `true`: keeps the per-plan data-edge and manifest port-id
@@ -561,8 +615,14 @@ is deep-merged over the profile preset, and the defaults preserve today's behavi
 **Admission and fail-closed routing.** A host makes additional drivers routable alongside its
 default backend through `GraphExecutionEngineConfig.drivers` / `defaultEngineId` /
 `knownDriverIds`, `GraphExecutionModuleOptions.drivers`, or
-`GraphBackendHostOptions.additionalEngines`. At admission the resolved driver routes to its
-registered backend. The **node-dialect gate** admits a `local`/`native` run only for
+`GraphBackendHostOptions.additionalEngines`. Only the engine's default backend (under the
+explicit `defaultEngineId` or its inferred flavour) and host-enabled `config.drivers` are
+routable: globally registering a backend in `GraphExecutionBackendRegistry` does not make it
+routable by an engine that did not enable it. A document selecting a globally registered but
+host-disabled backend fails closed (`GRAPH_DRIVER_UNKNOWN` or `GRAPH_DRIVER_UNAVAILABLE`) with
+zero executions. The engine capability catalogue still enumerates the registered backends
+independently. At admission the resolved driver routes to its explicitly routable backend.
+The **node-dialect gate** admits a `local`/`native` run only for
 engine-agnostic nodes: a Mastra-only kind (for example `core.agent.*` or `core.io.browser`) forces
 Mastra and fails closed on any other driver (`GRAPH_LOCAL_UNSUPPORTED_NODE_KIND` on local,
 `GRAPH_DRIVER_INELIGIBLE` otherwise). A node kind the selected backend declares unsupported fails
@@ -1398,7 +1458,8 @@ row (`syncFromCatalogue`), so node kinds are exposed through repository/adapter 
 The engine capability API serves a statically-derived, boot-time capability manifest
 (`GraphEngineCapabilityService`): it is built once from the backends registered in the
 `GraphExecutionBackendRegistry`, only allowlisted flavours (`local`, `mastra`, `dagster`) are advertised,
-and no remote engine is ever probed. Every `detail` is a static, reviewed literal — no secrets and no
+and no remote engine is ever probed. Capability advertisement is independent from run-admission
+routing: an engine only routes its default backend plus host-enabled `drivers`. Every `detail` is a static, reviewed literal — no secrets and no
 dynamic engine output. The manifest shape:
 
 ```typescript
@@ -1436,9 +1497,9 @@ an authenticated owner user is rejected with `401`) and can be relaxed to `"opti
 | `initAdapter` / `adapterUser` | Secure-default adapter bootstrap: only `initAdapter: true` installs a standalone `RamAdapter`; otherwise the host must have configured a Decaf adapter via `DecafModule.forRoot(...)`, and construction fails closed with a `GraphStoreError` when none is current |
 | `valueAdapter` | Adapter backing cached/pinned value persistence; falls back to the globally configured adapter (`Adapter.current`) |
 | `runAdapter` | Adapter backing run and run-event persistence; falls back to `valueAdapter`, then to `Adapter.current`. Runs and run events always persist through the adapter-backed `@repository()` stores (`RamGraphRunStore` / `RamGraphRunEventStore`) — never a process-local map |
-| `drivers` / `defaultEngineId` / `knownDriverIds` | Additional `GraphExecutionBackend`s made routable at admission for per-workflow driver selection (SAA-4579), the deployment default driver id, and driver ids recognised even when unregistered; when `drivers` is omitted only `backend` is routable |
+| `drivers` / `defaultEngineId` / `knownDriverIds` | Host-enabled additional `GraphExecutionBackend`s made routable at admission for per-workflow driver selection (SAA-4579), the deployment default driver id, and driver ids recognised even when unregistered; when `drivers` is omitted only `backend` is routable. Global `GraphExecutionBackendRegistry` entries are not implicitly routable. |
 | `seedWorkflows` | Canonical workflow documents seeded into the active backend at boot through the backend's `seedWorkflows` seam (see [Workflow seeding](#workflow-seeding)) |
-| `credentialAuthorizer` | Stage-8 credential existence/authorization hook wired into the engine's document validator; without it, credential checks are shape/type-only |
+| `credentialAuthorizer` | Stage-8 credential existence/authorization hook wired into the engine's document validator; without it, credential checks are shape/type-only. Any configured authorizer (including one supplied via a prebuilt `documentValidator`) marks the validator context-dependent and disables the engine's per-document preparation cache. |
 | `authHandler` | `AuthHandler` class installed via `DecafAuthModule.forRoot` (the for-nest pattern; typical values: `KeycloakAuthHandler` / `KeycloakNamespaceAuthHandler` from `@decaf-ts/integrations/nest`). It primes every request context with the authenticated `user` / `roles` / `namespaces` / `organization`, which `GraphAuthValidator` authorizes each workflow and node against |
 | `authGlobal` | When `true` (default when `authHandler` is set), the auth interceptor is registered globally; `false` installs the handler without a global interceptor (routes opt in with `@Auth()`) |
 | `authLogAccess` | When `true` (and `authHandler` is set), the handler emits OCSF-style access logs |

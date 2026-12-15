@@ -604,7 +604,7 @@ describe("local backend native feature application (SAA-4613)", () => {
     expect(metricCounts["graph_node_duration_seconds"]).toBe(2);
   });
 
-  it("DCFG-7 (delivered behavior): telemetry.metrics false alone is currently a no-op — spans and the metric are still recorded (gap)", async () => {
+  it("DCFG-7: telemetry.metrics false alone keeps node spans and suppresses the duration metric", async () => {
     const { engine } = await buildHarness([
       {
         kind: "test.echo",
@@ -623,13 +623,11 @@ describe("local backend native feature application (SAA-4613)", () => {
 
     expect(result.status).toBe("succeeded");
     expect(result.outputs.result).toBe(1);
-    // Current implementation gates both span and metric recording on `spans`
-    // alone; `metrics: false` is not consulted yet.
     expect(spans.filter((span) => span.name === "graph.node")).toHaveLength(2);
-    expect(metricCounts["graph_node_duration_seconds"]).toBe(2);
+    expect(metricCounts["graph_node_duration_seconds"] ?? 0).toBe(0);
   });
 
-  it("DCFG-6 (delivered behavior): telemetry.spans false disables both spans and the duration metric (gap: metrics stays true)", async () => {
+  it("DCFG-6: telemetry.spans false alone suppresses node spans and keeps the duration metric", async () => {
     const { engine } = await buildHarness([
       {
         kind: "test.echo",
@@ -644,6 +642,31 @@ describe("local backend native feature application (SAA-4613)", () => {
         { value: 1 },
         { nativeFeatures: nativeFeatures({ telemetry: { spans: false } }) }
       )
+    );
+
+    expect(result.status).toBe("succeeded");
+    expect(result.outputs.result).toBe(1);
+    expect(spans.filter((span) => span.name === "graph.node")).toHaveLength(0);
+    expect(metricCounts["graph_node_duration_seconds"]).toBe(2);
+  });
+
+  it("DCFG-6/7: document observability 'off' disables both node spans and duration metrics", async () => {
+    const { engine } = await buildHarness([
+      {
+        kind: "test.echo",
+        inputs: ["value"],
+        outputs: ["result"],
+        execute: (request) => ({ result: request.inputs.value }),
+      },
+    ]);
+    const document = twoNodeChain(
+      "native-telemetry-observability-off",
+      "test.echo",
+      "test.echo"
+    );
+    document.settings = { execution: { observability: "off" } as never };
+    const { result, spans, metricCounts } = await captureTelemetry(() =>
+      engine.execute(document, { value: 1 })
     );
 
     expect(result.status).toBe("succeeded");
@@ -969,6 +992,47 @@ describe("local backend native feature application (SAA-4613)", () => {
         });
       }
     );
+
+    it("rejects before a preceding non-pinnable node runs when settings.execution.pinning is false and a root sibling node is manifest-only pinnable", async () => {
+      let leadingCalls = 0;
+      let pinnableCalls = 0;
+      const { engine } = await buildHarness([
+        {
+          kind: "test.leading",
+          inputs: ["value"],
+          outputs: ["result"],
+          execute: (request) => {
+            leadingCalls += 1;
+            return { result: request.inputs.value };
+          },
+        },
+        {
+          kind: "test.manifest-pinnable",
+          inputs: ["value"],
+          outputs: ["result"],
+          metadata: manifestPinnable,
+          execute: (request) => {
+            pinnableCalls += 1;
+            return { result: request.inputs.value };
+          },
+        },
+      ]);
+      const document = twoNodeChain(
+        "manifest-pinning-root-pre-execution",
+        "test.leading",
+        "test.manifest-pinnable"
+      );
+      document.settings = { execution: { pinning: false } as never };
+
+      await expect(
+        engine.execute(document, { value: 1 })
+      ).rejects.toMatchObject({
+        graphCode: "GRAPH_DRIVER_FEATURE_UNSUPPORTED",
+        details: { unsupported: ["pinning"] },
+      });
+      expect(leadingCalls).toBe(0);
+      expect(pinnableCalls).toBe(0);
+    });
 
     it.each([
       ["reads false", { pinning: { reads: false } }, "pinning.reads"],

@@ -141,7 +141,13 @@ export function graphDecoratedWorkflowCompiler(
   });
   builder.setUi(graphWorkflowUiStateOf(options));
   builder.setMetadata(graphDocumentMetadataOf(definition));
-  builder.setExecution(graphExecutionRecordOf(workflow, definition));
+  builder.setExecution(
+    graphExecutionRecordOf(
+      workflow,
+      definition,
+      options.id ?? definition.tag ?? definition.name
+    )
+  );
   return builder.build();
 }
 
@@ -149,15 +155,18 @@ export function graphDecoratedWorkflowCompiler(
  * @description Serializes a workflow's execution selection into a JSON-safe document record.
  * @summary Literal fields are folded into a persisted snapshot. A resolver-bearing config is registered in
  * the process-local {@link GraphExecutionResolverRegistry} under the stable `<workflowTag>:execution`
- * reference; the document stores only `{ "$resolver": "<ref>" }` plus the literal snapshot fallback. A
- * function or code string never enters the canonical document.
+ * reference, bound to the compiled document's workflow identity; the document stores only
+ * `{ "$resolver": "<ref>" }` plus the literal snapshot fallback. A function or code string never enters
+ * the canonical document.
  * @param {GraphDecoratedWorkflowInput} workflow - The decorated workflow class or instance being compiled.
  * @param {GraphWorkflowDefinition} definition - The resolved workflow definition supplying tag/kind fallbacks.
+ * @param {string} workflowId - The compiled document's workflow identity (id/tag) binding the registry entry.
  * @returns {GraphExecutionDocumentRecord | undefined} The JSON-safe record, or `undefined` when the workflow declared no execution selection.
  */
 function graphExecutionRecordOf(
   workflow: GraphDecoratedWorkflowInput,
-  definition: GraphWorkflowDefinition
+  definition: GraphWorkflowDefinition,
+  workflowId: string
 ): GraphExecutionDocumentRecord | undefined {
   let execution: GraphExecutionConfig | undefined;
   try {
@@ -206,7 +215,7 @@ function graphExecutionRecordOf(
     definition.kind ||
     "workflow";
   const ref = GraphExecutionResolverRegistry.refFor(tag);
-  GraphExecutionResolverRegistry.register(ref, execution);
+  GraphExecutionResolverRegistry.register(ref, execution, workflowId);
   return {
     [GRAPH_EXECUTION_RESOLVER_KEY]: ref,
     ...(snapshot ? { snapshot } : {}),

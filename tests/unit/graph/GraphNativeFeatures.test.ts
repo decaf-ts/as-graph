@@ -238,15 +238,37 @@ describe("native profiles and features (DCFG-1…20, SAA-4582)", () => {
       }
     );
 
-    it("accepts finite non-negative coalesceWindowMs and positive scheduler concurrency", async () => {
-      const selection = await resolve({
+    it("accepts finite non-negative coalesceWindowMs (zero and positive) and positive scheduler concurrency", async () => {
+      const zero = await resolve({
         native: {
           events: { coalesceWindowMs: 0 },
           scheduler: { concurrency: 1 },
         },
       });
-      expect(selection.nativeFeatures.events.coalesceWindowMs).toBe(0);
-      expect(selection.nativeFeatures.scheduler.concurrency).toBe(1);
+      expect(zero.nativeFeatures.events.coalesceWindowMs).toBe(0);
+      expect(zero.nativeFeatures.scheduler.concurrency).toBe(1);
+
+      const positive = await resolve({
+        native: {
+          events: { coalesceWindowMs: 25 },
+          scheduler: { concurrency: 64 },
+        },
+      });
+      expect(positive.nativeFeatures.events.coalesceWindowMs).toBe(25);
+      expect(positive.nativeFeatures.scheduler.concurrency).toBe(64);
+    });
+
+    it("rejects scheduler.concurrency above the 64-node cap with GRAPH_DRIVER_INVALID_SELECTOR", async () => {
+      await expect(
+        resolve({ native: { scheduler: { concurrency: 65 } } })
+      ).rejects.toMatchObject({
+        graphCode: "GRAPH_DRIVER_INVALID_SELECTOR",
+        details: {
+          selector: "scheduler.concurrency",
+          concurrency: 65,
+          maxConcurrency: 64,
+        },
+      });
     });
   });
 });

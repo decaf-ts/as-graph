@@ -23,6 +23,7 @@ import type {
   GraphWorkflowDocument,
 } from "../../shared/graph";
 import {
+  GRAPH_MAX_NODE_CONCURRENCY,
   GraphExecutionEventType,
   GraphExecutionStatus,
   GraphVisualState,
@@ -286,8 +287,11 @@ export function serializeResumeData(value: unknown): string {
  * Per-run execution selectors on {@link GraphExecutionOptions} are honoured
  * alongside the native feature bag: `observability` gates node telemetry
  * spans/metrics through {@link graphObservabilityEnabled} (deterministic by run
- * id), and top-level `pinning: false` suppresses both pin reads and auto-pin
- * writes. Undefined selectors preserve the previous behaviour.
+ * id), with `telemetry.spans` and `telemetry.metrics` gated independently, and
+ * top-level `pinning: false` suppresses both pin reads and auto-pin writes.
+ * Undefined selectors preserve the previous behaviour. Node concurrency is
+ * bounded by {@link GRAPH_MAX_NODE_CONCURRENCY}: a higher request fails closed
+ * with `GRAPH_DRIVER_INVALID_SELECTOR` instead of being clamped.
  */
 export class LocalGraphExecutionBackend
   implements GraphExecutionBackend<LocalGraphExecutionBackendConfig>
@@ -692,9 +696,11 @@ export class LocalGraphExecutionBackend
    *
    * Per-run selectors are applied from `request.options`: `observability` gates
    * each node's telemetry span and duration metric through
-   * {@link graphObservabilityEnabled} (deterministic for the run id), and
-   * top-level `pinning: false` suppresses pin reads and auto-pin writes while
-   * leaving the native `pinning` feature bag and `usePinnedValues` untouched.
+   * {@link graphObservabilityEnabled} (deterministic for the run id), with
+   * `native.telemetry.spans` and `native.telemetry.metrics` gating the span and
+   * the metric independently; top-level `pinning: false` suppresses pin reads
+   * and auto-pin writes while leaving the native `pinning` feature bag and
+   * `usePinnedValues` untouched.
    *
    * @param request - The execution request.
    * @returns The complete execution result.
@@ -717,6 +723,9 @@ export class LocalGraphExecutionBackend
     const runId = frame.runId;
     const path = opts.path ?? [];
     const native = opts.nativeFeatures;
+    // Validate the effective scheduler ceiling before any node can run so an
+    // oversized request rejects with a typed error instead of being clamped.
+    this.resolveLayerConcurrency(opts);
     const emitFn = async (
       partial: Partial<GraphExecutionEvent>
     ): Promise<void> => {
@@ -825,7 +834,9 @@ export class LocalGraphExecutionBackend
   }
 
   /**
-   * Executes a layer of nodes with the configured concurrency.
+   * Executes a layer of nodes with the configured concurrency, rejecting any
+   * effective concurrency above {@link GRAPH_MAX_NODE_CONCURRENCY} with
+   * `GRAPH_DRIVER_INVALID_SELECTOR` instead of clamping.
    */
   private async executeLayer(
     frame: GraphExecutionFrame,
@@ -834,14 +845,7 @@ export class LocalGraphExecutionBackend
     opts: GraphExecutionOptions,
     emitFn: (event: Partial<GraphExecutionEvent>) => Promise<void>
   ): Promise<void> {
-    const concurrency = Math.max(
-      1,
-      Math.floor(
-        opts.concurrency ??
-          opts.nativeFeatures?.scheduler.concurrency ??
-          GRAPH_DEFAULT_CONCURRENCY
-      )
-    );
+    const concurrency = this.resolveLayerConcurrency(opts);
     // Iterate the layer in place rather than copying it into a queue and
     // splicing a batch out of that copy, and skip `Promise.all` for a
     // single-node batch (the common shape of a linear graph).
@@ -859,6 +863,38 @@ export class LocalGraphExecutionBackend
       }
       await Promise.all(pending);
     }
+  }
+
+  /**
+   * Resolves and validates the effective node concurrency for a layer.
+   *
+   * @param opts - Effective execution options.
+   * @returns The floored in-flight node ceiling.
+   * @throws {GraphExecutionError} `GRAPH_DRIVER_INVALID_SELECTOR` when the
+   *   effective concurrency is non-finite, below 1, or above
+   *   {@link GRAPH_MAX_NODE_CONCURRENCY}.
+   */
+  private resolveLayerConcurrency(opts: GraphExecutionOptions): number {
+    const requestedConcurrency =
+      opts.concurrency ??
+      opts.nativeFeatures?.scheduler.concurrency ??
+      GRAPH_DEFAULT_CONCURRENCY;
+    if (
+      typeof requestedConcurrency !== "number" ||
+      !Number.isFinite(requestedConcurrency) ||
+      requestedConcurrency < 1 ||
+      requestedConcurrency > GRAPH_MAX_NODE_CONCURRENCY
+    ) {
+      throw new GraphExecutionError(
+        `The node concurrency must be a finite number between 1 and ${GRAPH_MAX_NODE_CONCURRENCY}`,
+        "GRAPH_DRIVER_INVALID_SELECTOR",
+        {
+          concurrency: requestedConcurrency,
+          maxConcurrency: GRAPH_MAX_NODE_CONCURRENCY,
+        }
+      );
+    }
+    return Math.floor(requestedConcurrency);
   }
 
   /**
@@ -1032,15 +1068,23 @@ export class LocalGraphExecutionBackend
         metadata: planNode.instance.metadata,
       };
 
-      const telemetry =
+      const nodeObservability = graphObservabilityEnabled(
+        opts.observability,
+        frame.runId
+      );
+      const nodeSpansEnabled =
         this.features.telemetry &&
-        opts.nativeFeatures?.telemetry.spans !== false &&
-        graphObservabilityEnabled(opts.observability, frame.runId);
-      const nodeStarted = telemetry ? performance.now() : 0;
+        nodeObservability &&
+        opts.nativeFeatures?.telemetry.spans !== false;
+      const nodeMetricsEnabled =
+        this.features.telemetry &&
+        nodeObservability &&
+        opts.nativeFeatures?.telemetry.metrics !== false;
+      const nodeStarted = nodeMetricsEnabled ? performance.now() : 0;
       let nodeStatus = "succeeded";
       let rawOutputs: GraphExecutionValues | undefined;
       try {
-        rawOutputs = telemetry
+        rawOutputs = nodeSpansEnabled
           ? await withGraphSpan(
               "graph.node",
               {
@@ -1064,7 +1108,7 @@ export class LocalGraphExecutionBackend
         nodeStatus = "failed";
         throw error;
       } finally {
-        if (telemetry) {
+        if (nodeMetricsEnabled) {
           graphMetrics.nodeDuration.record(
             (performance.now() - nodeStarted) / 1000,
             { kind: planNode.kind, status: nodeStatus }

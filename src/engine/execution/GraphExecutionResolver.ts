@@ -25,6 +25,7 @@ import type {
 import {
   GRAPH_DRIVER_AUTO,
   GRAPH_EXECUTION_RESOLVER_KEY,
+  GRAPH_MAX_NODE_CONCURRENCY,
   GRAPH_NATIVE_FEATURE_KEYS,
   GraphExecutionResolverRegistry,
   assertSafeGraphExecutionKeys,
@@ -32,6 +33,8 @@ import {
   isGraphWorkflowDocumentShape,
   mergeGraphNativeFeatures,
 } from "../../shared/graph";
+
+export { GRAPH_MAX_NODE_CONCURRENCY } from "../../shared/graph";
 import { GraphExecutionError } from "../errors";
 import { DEFAULT_PINNING_METADATA } from "../pinning/GraphPinningMetadata";
 import { graphNodeConfig } from "../../node/base";
@@ -117,26 +120,62 @@ interface ExecutionRecord {
 
 /**
  * @description Reads and normalises `document.settings.execution`.
- * @summary A `{ "$resolver": ref }` record is resolved through the process-local registry; an absent class
- * falls back to the persisted snapshot and then the deployment default. A plain literal record is treated as
- * the authored decorator selection with the record itself as the snapshot fallback.
+ * @summary A `{ "$resolver": ref }` record must reference a registered config bound to the admitting
+ * document's workflow identity; mismatched or unregistered references fail closed with
+ * `GRAPH_DRIVER_INVALID_SELECTOR` and never fall back to the literal snapshot. A registered resolver that
+ * yields `undefined`/`null` may still fall through to the persisted snapshot. A plain literal record is
+ * treated as the authored decorator selection with the record itself as the snapshot fallback.
+ * Workflow identity is self-asserted from the persisted document (`document.id`/`name`), so a document
+ * author can bind a matching registry entry; out-of-band identity trust is the host's responsibility
+ * (resolver output is still validated selectors and authorization validates the document's own
+ * namespaces/nodes).
  * @param {GraphWorkflowDocument} document - The canonical workflow document being admitted.
- * @param {object} registry - The resolver registry class (static `get`) to look up references in.
+ * @param {object} registry - The resolver registry class to look up references in.
+ * @param {string} workflowIdentity - The admitting document's workflow identity.
  * @returns {ExecutionRecord} The normalized config/snapshot record and whether it held a resolver reference.
+ * @throws {GraphExecutionError} `GRAPH_DRIVER_INVALID_SELECTOR` for a malformed, unregistered, or
+ *   cross-workflow resolver reference.
  */
 function readExecutionRecord(
   document: GraphWorkflowDocument,
-  registry: typeof GraphExecutionResolverRegistry
+  registry: typeof GraphExecutionResolverRegistry,
+  workflowIdentity: string
 ): ExecutionRecord {
   const raw = document.settings?.["execution"];
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { hasResolverRef: false };
   const record = raw as Record<string, unknown>;
-  const ref = record[GRAPH_EXECUTION_RESOLVER_KEY];
-  if (typeof ref === "string") {
-    const config = registry.get(ref);
+  if (Object.prototype.hasOwnProperty.call(record, GRAPH_EXECUTION_RESOLVER_KEY)) {
+    const ref = record[GRAPH_EXECUTION_RESOLVER_KEY];
+    if (typeof ref !== "string" || ref.trim() === "") {
+      throw new GraphExecutionError(
+        `The execution resolver reference for workflow '${workflowIdentity}' must be a non-empty string`,
+        "GRAPH_DRIVER_INVALID_SELECTOR",
+        { workflowId: workflowIdentity, resolver: ref as unknown, reason: "malformed" }
+      );
+    }
+    const entry = registry.entryOf(ref);
+    if (!entry) {
+      throw new GraphExecutionError(
+        `The execution resolver reference '${ref}' for workflow '${workflowIdentity}' is not registered in this process`,
+        "GRAPH_DRIVER_INVALID_SELECTOR",
+        { workflowId: workflowIdentity, resolver: ref, reason: "unregistered" }
+      );
+    }
+    if (entry.workflowId !== workflowIdentity) {
+      throw new GraphExecutionError(
+        `The execution resolver reference '${ref}' is bound to workflow '${entry.workflowId}' and cannot be used by workflow '${workflowIdentity}'`,
+        "GRAPH_DRIVER_INVALID_SELECTOR",
+        {
+          workflowId: workflowIdentity,
+          resolver: ref,
+          owner: entry.workflowId,
+          reason: "workflow-mismatch",
+        }
+      );
+    }
     const snapshot = record["snapshot"];
     return {
-      ...(config ? { config } : {}),
+      config: entry.config,
       ...(snapshot && typeof snapshot === "object" && !Array.isArray(snapshot)
         ? { snapshot: snapshot as GraphExecutionSnapshot }
         : {}),
@@ -247,6 +286,52 @@ const OBSERVABILITY_LEVELS: ReadonlySet<string> = new Set([
   "sampled",
   "full",
 ]);
+const EXECUTION_FALLBACKS: ReadonlySet<string> = new Set(["strict", "default"]);
+
+/**
+ * Validates the shape of a resolved `native` selector before merging: unknown
+ * top-level keys remain ignored (C2), but known sections must be plain objects
+ * and `budget` must be a boolean.
+ *
+ * @param value - The resolved native selector value.
+ * @param workflowId - The workflow id used in error details.
+ * @returns {void}
+ * @throws {GraphExecutionError} `GRAPH_DRIVER_INVALID_SELECTOR` for a malformed known section.
+ */
+function assertNativeSelectorShape(
+  value: unknown,
+  workflowId: string
+): asserts value is GraphNativeDriverFeaturesInput {
+  if (!isGraphNativeFeatureBag(value)) {
+    throw new GraphExecutionError(
+      `The native selector for workflow '${workflowId}' must be an object`,
+      "GRAPH_DRIVER_INVALID_SELECTOR",
+      { workflowId, native: value }
+    );
+  }
+  for (const key of GRAPH_NATIVE_FEATURE_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    const section = value[key];
+    if (section === undefined) continue;
+    if (key === "budget") {
+      if (typeof section !== "boolean") {
+        throw new GraphExecutionError(
+          `The native.budget selector for workflow '${workflowId}' must be a boolean`,
+          "GRAPH_DRIVER_INVALID_SELECTOR",
+          { workflowId, field: "native.budget", native: section }
+        );
+      }
+      continue;
+    }
+    if (!isGraphNativeFeatureBag(section)) {
+      throw new GraphExecutionError(
+        `The native.${key} selector for workflow '${workflowId}' must be an object`,
+        "GRAPH_DRIVER_INVALID_SELECTOR",
+        { workflowId, field: `native.${key}`, native: section }
+      );
+    }
+  }
+}
 
 /**
  * @description Collects unknown top-level native feature keys.
@@ -332,18 +417,44 @@ function documentHasPinnableNodes(
  * @param {GraphNativeDriverFeatures} features - The fully-merged native feature set to validate.
  * @param {GraphWorkflowDocument} document - The canonical workflow document, inspected for pinnable nodes.
  * @returns {void}
- * @throws {GraphExecutionError} `GRAPH_DRIVER_FEATURE_UNSUPPORTED` when any requested toggle cannot be honoured.
+ * @throws {GraphExecutionError} `GRAPH_DRIVER_INVALID_SELECTOR` when a finite `scheduler.concurrency`
+ * exceeds {@link GRAPH_MAX_NODE_CONCURRENCY}, and `GRAPH_DRIVER_FEATURE_UNSUPPORTED` when any
+ * requested toggle cannot be honoured.
  */
 function assertNativeFeaturesHonoured(
   features: GraphNativeDriverFeatures,
   document: GraphWorkflowDocument
 ): void {
+  if (
+    typeof features.scheduler.concurrency === "number" &&
+    Number.isFinite(features.scheduler.concurrency) &&
+    features.scheduler.concurrency > GRAPH_MAX_NODE_CONCURRENCY
+  ) {
+    throw new GraphExecutionError(
+      `The scheduler.concurrency selector exceeds the maximum allowed node concurrency of ${GRAPH_MAX_NODE_CONCURRENCY}`,
+      "GRAPH_DRIVER_INVALID_SELECTOR",
+      {
+        selector: "scheduler.concurrency",
+        concurrency: features.scheduler.concurrency,
+        maxConcurrency: GRAPH_MAX_NODE_CONCURRENCY,
+      }
+    );
+  }
   const rejected: string[] = [];
-  if (features.values.validateOutputs === false) rejected.push("values.validateOutputs");
-  if (features.values.binaryRefs === false) rejected.push("values.binaryRefs");
-  if (features.abort.poll === false) rejected.push("abort.poll");
-  if (features.auth.propagate === false) rejected.push("auth.propagate");
-  if (features.budget === false) rejected.push("budget");
+  const rejectUnlessBoolean = (
+    key: string,
+    value: unknown,
+    allowFalse = true
+  ): void => {
+    if (typeof value !== "boolean" || (!allowFalse && value === false)) {
+      rejected.push(key);
+    }
+  };
+  rejectUnlessBoolean("values.validateOutputs", features.values.validateOutputs, false);
+  rejectUnlessBoolean("values.binaryRefs", features.values.binaryRefs, false);
+  rejectUnlessBoolean("abort.poll", features.abort.poll, false);
+  rejectUnlessBoolean("auth.propagate", features.auth.propagate, false);
+  rejectUnlessBoolean("budget", features.budget, false);
   if (features.scheduler.kind !== "layered") rejected.push("scheduler.kind");
   if (features.checkpoint.mode !== "none") rejected.push("checkpoint.mode");
   if (!["full", "coalesced", "terminal"].includes(features.events.mode)) {
@@ -355,12 +466,17 @@ function assertNativeFeaturesHonoured(
   if (!["full", "terminal", "none"].includes(features.events.retainInResult)) {
     rejected.push("events.retainInResult");
   }
+  rejectUnlessBoolean("events.edgeEvents", features.events.edgeEvents);
   if (features.pinning.writes !== "auto" && features.pinning.writes !== "off") {
     rejected.push("pinning.writes");
   }
-  if (typeof features.plan.cache !== "boolean") {
-    rejected.push("plan.cache");
-  }
+  rejectUnlessBoolean("pinning.reads", features.pinning.reads);
+  rejectUnlessBoolean("pinning.fingerprints", features.pinning.fingerprints);
+  rejectUnlessBoolean("telemetry.spans", features.telemetry.spans);
+  rejectUnlessBoolean("telemetry.metrics", features.telemetry.metrics);
+  rejectUnlessBoolean("logging.runLogger", features.logging.runLogger);
+  rejectUnlessBoolean("plan.cache", features.plan.cache);
+  rejectUnlessBoolean("errorPayload.stack", features.errorPayload.stack);
   if (
     typeof features.events.coalesceWindowMs !== "number" ||
     !Number.isFinite(features.events.coalesceWindowMs) ||
@@ -393,21 +509,34 @@ function assertNativeFeaturesHonoured(
 
 /**
  * @description Resolves a workflow's execution selection exactly once at admission.
- * @summary Rejects prototype-polluting keys in `settings.execution` before any resolver runs, applies the
- * fixed precedence — per-run override, decorator resolver, persisted literal snapshot, then deployment
- * default — expands `"auto"`, validates the selector/profile/observability/sample-rate/concurrency/replay/
- * cache-ledger/pinning selectors, merges the native profile and override, and fails closed on any
- * unsupported C0/C1/C2 request. `observabilitySampleRate` must be a finite number in `[0,1]`; any other
- * value fails with `GRAPH_DRIVER_INVALID_SELECTOR`. A top-level `pinning: false` fails closed with
- * `GRAPH_DRIVER_FEATURE_UNSUPPORTED` (`unsupported: ["pinning"]`) when the document declares pinnable nodes
- * (`DCFG-8` contract), otherwise it resolves. Pure apart from resolver evaluation; never mutates the
- * document.
+ * @summary Rejects prototype-polluting keys in `settings.execution` before any resolver runs, binds any
+ * `$resolver` reference to the admitting document's workflow identity (mismatched or unregistered
+ * references fail closed instead of falling back to the snapshot), applies the fixed precedence — per-run
+ * override, decorator resolver, persisted literal snapshot, then deployment default — expands `"auto"`,
+ * validates `fallback` (`strict`/`default`), every selector type/range (`driver`, `profile`,
+ * `observability`, `observabilitySampleRate`, `concurrency`, `replay`, `cacheLedger`, `pinning`,
+ * `native`), merges the native profile and override, and fails closed on any unsupported C0/C1/C2
+ * request. `observabilitySampleRate` must be a finite number in `[0,1]`; top-level `concurrency` must
+ * be a finite number in `[1, GRAPH_MAX_NODE_CONCURRENCY]`; `native.scheduler.concurrency` accepts
+ * fractional values in `(0,1)` here (they pass the resolver and fail later in the engine/backend),
+ * rejects a finite value above `GRAPH_MAX_NODE_CONCURRENCY` with `GRAPH_DRIVER_INVALID_SELECTOR`, and
+ * collects a non-number, zero, negative, or non-finite value into `rejected`, yielding
+ * `GRAPH_DRIVER_FEATURE_UNSUPPORTED`. A non-object `native` selector and malformed known `native`
+ * sections fail with `GRAPH_DRIVER_INVALID_SELECTOR`; any other malformed selector also fails with
+ * `GRAPH_DRIVER_INVALID_SELECTOR`. A top-level `pinning: false` fails closed with
+ * `GRAPH_DRIVER_FEATURE_UNSUPPORTED` (`unsupported: ["pinning"]`) when the document declares pinnable
+ * nodes (`DCFG-8` contract), otherwise it resolves. Pure apart from resolver evaluation; never mutates
+ * the document.
  * @param {ResolveGraphExecutionInput} input - The document, override, deployment default, environment, and limits.
  * @returns {Promise<GraphExecutionSelection>} The resolved driver, profile, native features, and source.
- * @throws {GraphExecutionError} `GRAPH_DRIVER_INVALID_SELECTOR` (including a non-finite or
- *   out-of-range `observabilitySampleRate`), `GRAPH_DRIVER_RESOLVER_FAILED`, `GRAPH_DRIVER_UNKNOWN`, or
- *   `GRAPH_DRIVER_FEATURE_UNSUPPORTED` (including `pinning: false` when the document declares pinnable
- *   nodes).
+ * @throws {GraphExecutionError} `GRAPH_DRIVER_INVALID_SELECTOR` (including malformed selectors,
+ *   malformed/unregistered/cross-workflow resolver references, non-finite or out-of-range
+ *   `observabilitySampleRate`, top-level `concurrency` outside `[1, GRAPH_MAX_NODE_CONCURRENCY]`, and
+ *   finite `native.scheduler.concurrency` above {@link GRAPH_MAX_NODE_CONCURRENCY}),
+ *   `GRAPH_DRIVER_RESOLVER_FAILED` (including when the `fallback` resolver throws),
+ *   `GRAPH_DRIVER_UNKNOWN`, or `GRAPH_DRIVER_FEATURE_UNSUPPORTED` (including `pinning: false` when
+ *   the document declares pinnable nodes, and non-number/zero/negative/non-finite
+ *   `native.scheduler.concurrency`).
  * @example
  * ```ts
  * import { resolveGraphExecution } from "@decaf-ts/as-graph";
@@ -426,10 +555,28 @@ function assertNativeFeaturesHonoured(
  *   participant Resolver as Host resolver
  *   Caller->>Resolve: resolveGraphExecution(input)
  *   activate Resolve
- *   Resolve->>Registry: get($resolver ref)
- *   activate Registry
- *   Registry-->>Resolve: config or undefined
- *   deactivate Registry
+ *   alt settings.execution holds $resolver ref
+ *     Resolve->>Registry: entryOf(ref)
+ *     activate Registry
+ *     Registry-->>Resolve: entry or undefined
+ *     deactivate Registry
+ *     alt malformed, unregistered, or cross-workflow ref
+ *       Resolve-->>Caller: throw GRAPH_DRIVER_INVALID_SELECTOR (no snapshot fallback)
+ *     else ref bound to this workflow
+ *       Resolve->>Resolve: use entry config + persisted snapshot
+ *     end
+ *   else literal execution record
+ *     Resolve->>Resolve: use record as decorator config/snapshot
+ *   end
+ *   Resolve->>Resolver: resolve fallback selector
+ *   activate Resolver
+ *   alt fallback resolver throws or times out
+ *     Resolver-->>Resolve: error
+ *     Resolve-->>Caller: throw GRAPH_DRIVER_RESOLVER_FAILED
+ *   else fallback resolved
+ *     Resolver-->>Resolve: "strict" or "default"
+ *   end
+ *   deactivate Resolver
  *   alt per-run override supplied
  *     Resolve->>Resolve: source = override
  *   else decorator driver resolver
@@ -455,7 +602,9 @@ function assertNativeFeaturesHonoured(
  *     Resolve-->>Caller: throw GRAPH_DRIVER_UNKNOWN
  *   else merge profile and native features
  *     Resolve->>Resolve: assertNativeFeaturesHonoured(...)
- *     alt C0/C1 toggle rejected
+ *     alt finite scheduler.concurrency above cap
+ *       Resolve-->>Caller: throw GRAPH_DRIVER_INVALID_SELECTOR
+ *     else C0/C1 toggle or non-number/zero/negative/non-finite scheduler.concurrency rejected
  *       Resolve-->>Caller: throw GRAPH_DRIVER_FEATURE_UNSUPPORTED
  *     else all toggles honoured
  *       Resolve-->>Caller: GraphExecutionSelection
@@ -473,9 +622,15 @@ export async function resolveGraphExecution(
     "settings.execution"
   );
   const workflowId = input.workflowId ?? input.document.id ?? input.document.name;
+  const workflowIdentity =
+    input.document.id || input.document.name || workflowId;
   const timeoutMs = input.timeoutMs ?? GRAPH_EXECUTION_RESOLVER_TIMEOUT_MS;
   const registry = GraphExecutionResolverRegistry;
-  const record = readExecutionRecord(input.document, registry);
+  const record = readExecutionRecord(
+    input.document,
+    registry,
+    workflowIdentity
+  );
   const config = record.config;
   const snapshot = record.snapshot;
   const context: GraphExecutionResolutionContext = {
@@ -489,7 +644,8 @@ export async function resolveGraphExecution(
   };
 
   // Resolve the fallback policy first: it governs how a driver-resolver failure
-  // is handled. It is itself a literal/resolver with the same fall-through.
+  // is handled. It is itself a literal/resolver with the same fall-through, but
+  // a failed resolver or malformed value fails closed before it can be used.
   const fallbackResolution = await resolveField<GraphExecutionFallback>(
     config?.fallback,
     snapshot?.fallback,
@@ -497,8 +653,28 @@ export async function resolveGraphExecution(
     timeoutMs,
     "fallback"
   );
-  const fallback: GraphExecutionFallback =
-    fallbackResolution.value === "default" ? "default" : "strict";
+  if (fallbackResolution.failed) {
+    throw new GraphExecutionError(
+      `The fallback resolver for workflow '${workflowId}' failed`,
+      "GRAPH_DRIVER_RESOLVER_FAILED",
+      { workflowId, field: "fallback" }
+    );
+  }
+  const fallbackValue: unknown =
+    fallbackResolution.value === undefined
+      ? "strict"
+      : fallbackResolution.value;
+  if (
+    typeof fallbackValue !== "string" ||
+    !EXECUTION_FALLBACKS.has(fallbackValue)
+  ) {
+    throw new GraphExecutionError(
+      `The fallback selector for workflow '${workflowId}' must be 'strict' or 'default'`,
+      "GRAPH_DRIVER_INVALID_SELECTOR",
+      { workflowId, fallback: fallbackValue }
+    );
+  }
+  const fallback = fallbackValue as GraphExecutionFallback;
 
   let fallbackUsed = false;
   let driverResolution: FieldResolution<GraphConfiguredDriverId>;
@@ -529,7 +705,10 @@ export async function resolveGraphExecution(
       }
     } else {
       source = driverResolution.source;
-      const value = driverResolution.value ?? input.deploymentDefault;
+      const value =
+        driverResolution.value === undefined
+          ? input.deploymentDefault
+          : driverResolution.value;
       if (typeof value !== "string" || value.trim() === "") {
         throw new GraphExecutionError(
           `The execution driver selector for workflow '${workflowId}' must be a non-empty string`,
@@ -594,7 +773,10 @@ export async function resolveGraphExecution(
     snapshot?.profile,
     "profile"
   );
-  const profileValue = profileResolution.value ?? "native-balanced";
+  const profileValue: unknown =
+    profileResolution.value === undefined
+      ? "native-balanced"
+      : profileResolution.value;
   if (typeof profileValue !== "string" || !NATIVE_PROFILES.has(profileValue)) {
     throw new GraphExecutionError(
       `Unknown native driver profile '${String(profileValue)}' for workflow '${workflowId}'`,
@@ -658,10 +840,10 @@ export async function resolveGraphExecution(
     snapshot?.native,
     "native"
   );
-  const nativeOverride =
-    nativeResolution.value && typeof nativeResolution.value === "object"
-      ? nativeResolution.value
-      : undefined;
+  const nativeOverride = nativeResolution.value;
+  if (nativeOverride !== undefined) {
+    assertNativeSelectorShape(nativeOverride, workflowId);
+  }
   const nativeFeatures = mergeGraphNativeFeatures(profile, nativeOverride);
   assertNativeFeaturesHonoured(nativeFeatures, input.document);
 
@@ -673,11 +855,20 @@ export async function resolveGraphExecution(
   let concurrency: number | undefined;
   if (concurrencyResolution.value !== undefined) {
     const value = concurrencyResolution.value;
-    if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    if (
+      typeof value !== "number" ||
+      !Number.isFinite(value) ||
+      value < 1 ||
+      value > GRAPH_MAX_NODE_CONCURRENCY
+    ) {
       throw new GraphExecutionError(
-        `The concurrency selector for workflow '${workflowId}' must be a positive number`,
+        `The concurrency selector for workflow '${workflowId}' must be a finite number between 1 and ${GRAPH_MAX_NODE_CONCURRENCY}`,
         "GRAPH_DRIVER_INVALID_SELECTOR",
-        { workflowId, concurrency: value }
+        {
+          workflowId,
+          concurrency: value,
+          maxConcurrency: GRAPH_MAX_NODE_CONCURRENCY,
+        }
       );
     }
     concurrency = Math.floor(value);

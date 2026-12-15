@@ -16,6 +16,7 @@ import {
   GraphExecutionResolverRegistry,
   GraphWorkflowDocumentBuilder,
 } from "../../../src/shared/graph";
+import { resolveGraphExecution } from "../../../src/engine/execution/GraphExecutionResolver";
 
 @graph("exec-literal-wf")
 @config({
@@ -94,6 +95,23 @@ describe("execution selection compilation (SAA-4582)", () => {
     expect(GraphExecutionResolverRegistry.get("exec-mixed-wf:execution")).toEqual(
       expect.objectContaining({ profile: "native-throughput" })
     );
+    expect(GraphExecutionResolverRegistry.ownerOf("exec-mixed-wf:execution")).toBe(
+      "exec-mixed-wf"
+    );
+  });
+
+  it("binds the compiled resolver to the compiled document identity and resolves through admission", async () => {
+    const document = graphDecoratedWorkflowCompiler(ResolverExecutionWorkflow);
+    const ref = GraphExecutionResolverRegistry.refFor("exec-resolver-wf");
+    expect(GraphExecutionResolverRegistry.ownerOf(ref)).toBe("exec-resolver-wf");
+
+    const selection = await resolveGraphExecution({
+      document,
+      deploymentDefault: "local",
+      env: { GRAPH_SHADOW: "1" },
+    });
+    expect(selection.requestedEngineId).toBe("mastra");
+    expect(selection.source).toBe("decorator");
   });
 
   it("never puts a function or code string into the canonical document", () => {

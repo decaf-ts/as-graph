@@ -6,7 +6,8 @@
  * driver/profile it wants without putting a function or a code string into the
  * canonical {@link GraphWorkflowDocument}. The resolver functions are trusted
  * host code registered here; the document stores only a `{ "$resolver": "<ref>" }`
- * record plus a JSON-safe literal snapshot fallback.
+ * record bound to its owning workflow identity plus a JSON-safe literal snapshot
+ * used only when the registered resolver resolves to `undefined`/`null`.
  */
 
 import { isGraphUnsafeObjectKey, type GraphJsonValue } from "./document/GraphJsonValue";
@@ -114,6 +115,17 @@ export type GraphNativeRetainInResult = "full" | "terminal" | "none";
 /** Scheduler kind (`DCFG-11`). */
 export type GraphNativeSchedulerKind = "layered" | "eager";
 
+/**
+ * @description Hard upper bound on document-declared node concurrency.
+ * @summary Applies to both the top-level `concurrency` selector and
+ * `native.scheduler.concurrency`. Values above this cap fail admission with
+ * `GRAPH_DRIVER_INVALID_SELECTOR` (fail closed; never clamped). The bound keeps
+ * a single workflow document from pinning an unbounded number of in-flight
+ * node executions on the host.
+ * @constant {number}
+ */
+export const GRAPH_MAX_NODE_CONCURRENCY = 64;
+
 /** Checkpoint mode (`DCFG-13`). */
 export type GraphNativeCheckpointMode = "none" | "layer" | "node";
 
@@ -131,7 +143,11 @@ export interface GraphNativeDriverFeatures {
   /** `DCFG-1`: node/edge lifecycle event volume. */
   events: {
     mode: GraphNativeEventMode;
-    /** `DCFG-2`: coalesced flush window in ms (0 = flush at layer boundary). */
+    /**
+     * `DCFG-2`: reserved coalesced flush window in ms. Validated as a finite,
+     * non-negative number but not applied to event buffering: `coalesced` mode
+     * currently flushes at the layer boundary regardless of this value.
+     */
     coalesceWindowMs: number;
     /** `DCFG-3`: emit `EDGE_STATE_CHANGED`/`EDGE_VALUE_ROUTED`. */
     edgeEvents: boolean;
@@ -144,7 +160,10 @@ export interface GraphNativeDriverFeatures {
   telemetry: {
     /** `DCFG-6`: wrap each node execution in a `graph.node` span. */
     spans: boolean;
-    /** `DCFG-7`: record the per-node duration metric. */
+    /**
+     * `DCFG-7`: record the per-node duration metric. Gated independently from
+     * {@link spans}; both multiply with the run-level observability decision.
+     */
     metrics: boolean;
   };
   /** `DCFG-8`/`DCFG-9`/`DCFG-10`: pin read/fingerprint/write cadence (C1). */
@@ -160,7 +179,7 @@ export interface GraphNativeDriverFeatures {
   scheduler: {
     /** `DCFG-11`: node scheduling strategy; only `layered` is supported. */
     kind: GraphNativeSchedulerKind;
-    /** `DCFG-12`: maximum concurrent node executions within a layer. */
+    /** `DCFG-12`: maximum concurrent node executions within a layer; capped at {@link GRAPH_MAX_NODE_CONCURRENCY}, values above fail `GRAPH_DRIVER_INVALID_SELECTOR`. */
     concurrency: number;
   };
   /** `DCFG-13`: optional mid-run checkpoint. */
@@ -360,8 +379,9 @@ export const GRAPH_EXECUTION_RESOLVER_KEY = "$resolver" as const;
 
 /**
  * The JSON-safe record persisted at `document.settings.execution`: either a
- * literal snapshot or a registry reference plus (optionally) a literal snapshot
- * fallback.
+ * literal snapshot or a registry reference bound to the document's workflow
+ * identity plus (optionally) a literal snapshot fallback used only when the
+ * registered resolver returns `undefined`/`null`.
  */
 export type GraphExecutionDocumentRecord =
   | GraphExecutionSnapshot
@@ -457,11 +477,20 @@ export interface GraphExecutionConfig {
    * resolves. Undefined preserves the backend's existing behaviour.
    */
   pinning?: GraphExecutionValueOrResolver<boolean>;
-  /** Run concurrency ceiling. */
+  /**
+   * Run concurrency ceiling. Must resolve to a finite number in
+   * `[1, GRAPH_MAX_NODE_CONCURRENCY]`; non-finite, fractional values below `1`
+   * (for example `0.5`), zero, negative, and above-cap values fail admission
+   * with `GRAPH_DRIVER_INVALID_SELECTOR`.
+   */
   concurrency?: GraphExecutionValueOrResolver<number | undefined>;
-  /** The full native driver feature bag. */
+  /**
+   * The full native driver feature bag. Must resolve to a plain object bag;
+   * any other non-undefined value fails admission with
+   * `GRAPH_DRIVER_INVALID_SELECTOR`.
+   */
   native?: GraphExecutionValueOrResolver<GraphNativeDriverFeaturesInput>;
-  /** Explicit literal snapshot used when the resolver cannot be reattached. */
+  /** Explicit literal snapshot used only when the registered resolver yields `undefined`/`null`. */
   snapshot?: GraphExecutionSnapshot;
 }
 
@@ -473,22 +502,43 @@ export type GraphExecutionResolutionSource =
   | "deployment";
 
 /**
+ * One registry entry: the trusted resolver config plus the workflow identity it
+ * was registered for.
+ */
+export interface GraphExecutionResolverEntry {
+  /** The stable reference the entry is stored under. */
+  readonly ref: string;
+  /** The workflow identity that owns this resolver config. */
+  readonly workflowId: string;
+  /** The trusted execution configuration. */
+  readonly config: GraphExecutionConfig;
+}
+
+/**
  * @description Process-local registry of resolver-bearing execution configs.
  * @summary The canonical document never holds a function or code string; it holds a stable reference that
- * resolves here when the workflow class was loaded in this process. When the class is absent in a process
- * (for example a different worker), admission falls back to the persisted literal snapshot and then the
- * deployment default.
+ * resolves here only when the workflow class was loaded in this process and the reference is bound to the
+ * admitting document's workflow identity. A reference owned by another workflow or absent from the registry
+ * fails admission closed with `GRAPH_DRIVER_INVALID_SELECTOR`; the persisted literal snapshot is never used
+ * as a silent fallback for an unmatched or unregistered reference (only for a registered resolver that yields
+ * `undefined`/`null`).
+ *
+ * Workflow identity is self-asserted from the persisted document (`document.id`/`name`), and the registry
+ * owner binding is also a persisted-document field: a document author who controls those fields can bind
+ * the matching registry entry. The check only prevents accidental cross-workflow reuse; out-of-band identity
+ * trust is the host's responsibility. The blast radius is bounded because resolver output is still validated
+ * selectors and authorization validates the document's own namespaces/nodes.
  * @class GraphExecutionResolverRegistry
  * @example
  * ```ts
  * import { GraphExecutionResolverRegistry } from "@decaf-ts/as-graph/shared";
  * const ref = GraphExecutionResolverRegistry.refFor("nightly-etl");
- * GraphExecutionResolverRegistry.register(ref, { driver: "local" });
+ * GraphExecutionResolverRegistry.register(ref, { driver: "local" }, "nightly-etl");
  * const config = GraphExecutionResolverRegistry.get(ref);
  * ```
  */
 export class GraphExecutionResolverRegistry {
-  private static readonly _cache = new Map<string, GraphExecutionConfig>();
+  private static readonly _cache = new Map<string, GraphExecutionResolverEntry>();
 
   /**
    * Builds the stable reference for a workflow's execution config.
@@ -501,14 +551,27 @@ export class GraphExecutionResolverRegistry {
   }
 
   /**
-   * Registers (or replaces) the execution config under `ref`.
+   * Registers (or replaces) the execution config under `ref`, bound to its owning workflow identity.
    *
    * @param {string} ref - The stable execution config reference.
    * @param {GraphExecutionConfig} config - The execution configuration to register.
+   * @param {string} [workflowId] - The owning workflow identity; defaults to the reference's tag prefix.
    * @returns {void}
    */
-  static register(ref: string, config: GraphExecutionConfig): void {
-    GraphExecutionResolverRegistry._cache.set(ref, config);
+  static register(
+    ref: string,
+    config: GraphExecutionConfig,
+    workflowId?: string
+  ): void {
+    const owner =
+      workflowId ??
+      (ref.endsWith(":execution")
+        ? ref.slice(0, -":execution".length)
+        : ref);
+    GraphExecutionResolverRegistry._cache.set(
+      ref,
+      Object.freeze({ ref, workflowId: owner, config })
+    );
   }
 
   /**
@@ -518,7 +581,27 @@ export class GraphExecutionResolverRegistry {
    * @returns {GraphExecutionConfig | undefined} The registered config, or `undefined` when this process never loaded the workflow class.
    */
   static get(ref: string): GraphExecutionConfig | undefined {
+    return GraphExecutionResolverRegistry._cache.get(ref)?.config;
+  }
+
+  /**
+   * Resolves a registry entry including its bound workflow identity.
+   *
+   * @param {string} ref - The stable execution config reference.
+   * @returns {GraphExecutionResolverEntry | undefined} The registered entry, or `undefined` when absent.
+   */
+  static entryOf(ref: string): GraphExecutionResolverEntry | undefined {
     return GraphExecutionResolverRegistry._cache.get(ref);
+  }
+
+  /**
+   * Returns the workflow identity a registered reference is bound to.
+   *
+   * @param {string} ref - The stable execution config reference.
+   * @returns {string | undefined} The owning workflow identity, or `undefined` when absent.
+   */
+  static ownerOf(ref: string): string | undefined {
+    return GraphExecutionResolverRegistry._cache.get(ref)?.workflowId;
   }
 
   /**

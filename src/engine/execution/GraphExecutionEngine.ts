@@ -115,9 +115,10 @@ import {
   type GraphExecutionSelection,
 } from "./GraphExecutionResolver";
 import { GraphDriverRouter } from "./GraphDriverRouter";
-import type {
-  GraphConfiguredDriverId,
-  GraphNativeDriverFeatures,
+import {
+  GRAPH_MAX_NODE_CONCURRENCY,
+  type GraphConfiguredDriverId,
+  type GraphNativeDriverFeatures,
 } from "../../shared/graph";
 import {
   GraphAuthValidator,
@@ -399,8 +400,10 @@ export interface GraphExecutionEngineConfig {
   /**
    * Every enabled execution driver the host registered (SAA-4579). When the host
    * supplies more than one, a workflow's `@driver`/`@config` selection at run
-   * admission routes to the matching backend. When omitted, only `backend` (and
-   * the global registry) is routable, preserving the single-backend behaviour.
+   * admission routes to the matching backend. When omitted, only `backend`
+   * (under `defaultEngineId` or its inferred flavour) is routable: globally
+   * registered backends are never added implicitly, so a document cannot route
+   * to an ambiently registered backend the host did not enable.
    */
   drivers?: readonly GraphExecutionBackend[];
   /**
@@ -584,23 +587,23 @@ export class GraphExecutionEngine
     this.binaryStoreConfig = config.binaryStore;
     this.resolvedBinaryStore = undefined;
 
-    // Build the routable driver set: every globally registered backend, the
-    // default backend under its inferred id, and any host-supplied `drivers`.
+    // Build the routable driver set: only the default backend (under the
+    // explicitly configured default id or its inferred flavour) and the
+    // host-enabled `config.drivers`. Global registry entries are never added
+    // implicitly, so a document cannot route to an ambiently registered backend
+    // the host did not enable for this engine.
     const driverBackends = new Map<string, GraphExecutionBackend>();
-    for (const entry of GraphExecutionBackendRegistry.list()) {
-      driverBackends.set(entry.flavour, entry.backend);
-    }
     const defaultEngineId =
       config.defaultEngineId ??
-      graphDriverIdOfBackend(
-        backend,
-        config.defaultEngineId ?? GraphExecutionBackendRegistry.currentFlavour
-      ) ??
+      graphDriverIdOfBackend(backend, undefined) ??
+      GraphExecutionBackendRegistry.currentFlavour ??
       GRAPH_LOCAL_EXECUTION_BACKEND;
     driverBackends.set(defaultEngineId, backend);
     for (const driver of config.drivers ?? []) {
       const flavour = graphDriverIdOfBackend(driver, undefined);
-      if (flavour) driverBackends.set(flavour, driver);
+      if (!flavour) continue;
+      if (flavour === defaultEngineId && driver !== backend) continue;
+      driverBackends.set(flavour, driver);
     }
     const knownDriverIds = new Set<string>([
       ...GRAPH_BUILT_IN_DRIVER_IDS,
@@ -818,7 +821,11 @@ export class GraphExecutionEngine
    * manifest, or executor changes. Using object identity keeps the cached plan
    * bound to the same document instance, so `context.document` identity is
    * preserved. Skipped entirely when a `credentialAuthorizer` hook is
-   * configured, because that hook must be consulted on every run.
+   * configured, when a prebuilt `config.documentValidator` carries an internal
+   * `credentialAuthorizer` (`documentValidator.cacheable === false`), or when
+   * the validator's `cacheable` signal is unknown/non-boolean (fails closed);
+   * context-dependent validation and stage-8 authorization must run on every
+   * run.
    */
   private readonly preparationCache = new WeakMap<
     GraphWorkflowDocument,
@@ -968,7 +975,15 @@ export class GraphExecutionEngine
    * accepted — compile them with the §4.18 transition compiler first.
    *
    * Admission resolves the workflow's execution selection once and routes the
-   * run to the selected backend. The resolved `observability`, `replay`,
+   * run to the selected backend. Only the engine's default backend and the
+   * host-enabled `config.drivers` are routable: globally registered backends
+   * are never routed implicitly, so a requested id outside the known set fails
+   * with `GRAPH_DRIVER_UNKNOWN` and a known-but-unenabled id fails with
+   * `GRAPH_DRIVER_UNAVAILABLE`. Effective concurrency is validated before
+   * planning or execution: both `concurrency` and
+   * `nativeFeatures.scheduler.concurrency` must be finite numbers in
+   * `[1, GRAPH_MAX_NODE_CONCURRENCY]`, otherwise admission fails closed with
+   * `GRAPH_DRIVER_INVALID_SELECTOR`. The resolved `observability`, `replay`,
    * `cacheLedger`, and `pinning` selectors are propagated onto the effective
    * options. Sub-workflow children launched with `inheritParentPinningGuard`
    * then inherit the parent run's effective pinning safety constraints
@@ -1014,6 +1029,12 @@ export class GraphExecutionEngine
    *   `metadata.execution` with the effective driver and applied selectors.
    * @throws {GraphDocumentValidationError} when the document fails the
    *   nine-stage validation gate (carries every structured issue).
+   * @throws {GraphExecutionError} with `GRAPH_DRIVER_INVALID_SELECTOR` when
+   *   admission rejects a malformed or fail-closed execution selection
+   *   (including malformed, unregistered, or cross-workflow resolver
+   *   references) or when effective `concurrency` /
+   *   `nativeFeatures.scheduler.concurrency` is not a finite number in
+   *   `[1, GRAPH_MAX_NODE_CONCURRENCY]`.
    * @throws {GraphExecutionError} with `GRAPH_DRIVER_FEATURE_UNSUPPORTED` when
    *   the resolved plan tree (including nested loop, errorBoundary, and
    *   sub-workflow child documents) contains pinnable nodes but a requested
@@ -1161,6 +1182,29 @@ export class GraphExecutionEngine
     if (opts.concurrency === undefined) {
       opts.concurrency =
         opts.nativeFeatures?.scheduler.concurrency ?? GRAPH_DEFAULT_CONCURRENCY;
+    }
+    for (const [selector, value] of [
+      ["concurrency", opts.concurrency],
+      ...(opts.nativeFeatures?.scheduler !== undefined
+        ? [["scheduler.concurrency", opts.nativeFeatures.scheduler.concurrency]]
+        : []),
+    ] as Array<[string, unknown]>) {
+      if (
+        typeof value !== "number" ||
+        !Number.isFinite(value) ||
+        value < 1 ||
+        value > GRAPH_MAX_NODE_CONCURRENCY
+      ) {
+        throw new GraphExecutionError(
+          `The ${selector} must be a finite number between 1 and ${GRAPH_MAX_NODE_CONCURRENCY}`,
+          "GRAPH_DRIVER_INVALID_SELECTOR",
+          {
+            selector,
+            concurrency: value,
+            maxConcurrency: GRAPH_MAX_NODE_CONCURRENCY,
+          }
+        );
+      }
     }
     if (
       options.inheritParentPinningGuard === true &&
@@ -1324,11 +1368,18 @@ export class GraphExecutionEngine
     // document object (loop bodies, warm workflows, benchmarks). The cache is
     // keyed by object identity and re-checked by content fingerprint and
     // catalogue revision, so a mutation or a registration change invalidates
-    // it. It is disabled when a credential authorizer is configured, because
-    // that hook must run per execution. The validation/planning events are
-    // still emitted on a hit with identical payloads, so the event contract and
-    // run lifecycle are unchanged.
-    const cacheable = !this.config?.credentialAuthorizer;
+    // it. It is disabled whenever the effective validator is context-dependent
+    // (its explicit `cacheable` signal is false, covering a credential
+    // authorizer wired into a prebuilt `documentValidator` as well as the
+    // top-level config hook), because stage-8 authorization must run per
+    // execution. An unknown/non-boolean `cacheable` signal fails closed
+    // (disabled) so a custom validator whose contract cannot be proven
+    // context-independent never skips stage-8 re-checks. The
+    // validation/planning events are still emitted on a hit with identical
+    // payloads, so the event contract and run lifecycle are unchanged.
+    const cacheable =
+      this.documentValidator.cacheable === true &&
+      !this.config?.credentialAuthorizer;
     const catalogueRevision = this.client.catalogue.revision;
     const fingerprint = cacheable
       ? graphRunDocumentFingerprint(document)
