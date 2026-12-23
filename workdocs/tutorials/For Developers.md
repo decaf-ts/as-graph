@@ -122,9 +122,9 @@ Preconfigured Jest-based testing:
 - `npm run coverage` – stores coverage and test reports under `workdocs/reports`.
 - Coverage and test results become part of the exported docs.
 - Ignores `cli.ts` from coverage since that is an executable file.
-- Uses `jest.config.ts` as the base config.
-- Uses `workdocs/reports/jest.coverage.config.ts` for coverage-specific settings.
-- Defines the coverage threshold in `workdocs/reports/jest.coverage.config.ts`.
+- Uses `jest.config.cjs` as the base config.
+- Uses `workdocs/reports/jest.coverage.config.cjs` for coverage-specific settings.
+- Defines the coverage threshold in `workdocs/reports/jest.coverage.config.cjs`.
 
 ## Documentation
 
@@ -134,7 +134,7 @@ There are 3 steps in generating the documentation (automated in CI):
 
 - `npm run drawings` - generates png files from each drawing in the `workdocs/drawings` folder and moves them to the `workdocs/resources` folder (requires Docker);
 - `npm run uml` - generates png files from each PlantUML diagram in the `workdocs/uml` folder and moves them to the `workdocs/resources` folder (requires Docker);
-- `npm run docs` - (should be ran after `npm run coverage` to include test results and coverage) this has several stages, defined under the `npx build-docs`):
+- `npm run docs` - (should be ran after `npm run coverage` to include test results and coverage) this has several stages, defined under `build-scripts --docs`:
   - compiles the Readme file via md compile:
     - enables keeping separate files for sections that are then joined into a single file;
     - Allows keeping specific files in the jsdoc tutorial folder so they show up on their own menu;
@@ -251,7 +251,7 @@ repository-root
 │   .snyk                           <-- vulnerability scan (via snyk) config
 │   .token                          <-- token for dependencies in private registries
 │   .eslint.config.js               <-- linting for the project
-│   jest.config.ts                  <-- Tests Configuration file
+│   jest.config.cjs                 <-- Tests Configuration file
 │   LICENCE.md                      <-- Licence disclamer
 │   package.json
 │   package-lock.json
@@ -299,7 +299,7 @@ repository-root
     │   └───data                    <-- folder used as temp while genrating reports wiht attachements
     │   └───html                    <-- test results (jest-html-reporters) complete test report with attachements
     │   └───junit                   <-- test results (junit xml)
-    │   └───jest.coverage.config.ts <-- jest config collecting coverage and exporting test results (extends base config)
+    │   └───jest.coverage.config.cjs <-- jest config collecting coverage and exporting test results (extends base config)
     │───resources                   <-- Folder storing generated content (compiled uml, drawio, etc)
     │───tutorials                   <-- Tutorial folder (will show up on tutorial section in generated documentation)
     │───uml                         <-- folder containing puml files to be compiled along with the documentation

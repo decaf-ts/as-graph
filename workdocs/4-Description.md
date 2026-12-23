@@ -49,7 +49,7 @@ src/
 │   │   ├── constants.ts  # GraphKeys, statuses, visual states, event types
 │   │   ├── reader.ts     # metadata readers (ports, nodes, workflows)
 │   │   └── snapshot.ts   # frontend-safe execution snapshots
-│   └── ui/               # framework-neutral view models for the graph UI
+│   └── ui/               # shared UI metadata keys consumed by @decaf-ts/ui-decorators/graph
 ├── node/       # engine-neutral built-in @node classes, one folder per node: node/<category>/<sub>/<node>/node.ts
 │               # (triggers, flow, data, io, storage, devops, comms, utility, boundary)
 ├── engine/     # execution engine (planning, validation, auth, credentials, loops, pinning, runs, store, catalog)
@@ -89,9 +89,9 @@ classes exported from the main entry point are in-process test doubles, not prod
 
 #### Architecture
 
-The canonical document model and the engine execution flow are rendered from the PlantUML sources in
-`workdocs/uml/` (sources alongside the images):
+The canonical document model and the engine execution flow are maintained as PlantUML sources under
+`workdocs/uml/`; `npm run uml` renders them to PNGs in `workdocs/resources/` (generated images are
+not committed):
 
-![Workflow document model](./workdocs/uml/diagram.png)
-
-![Engine execution flow](./workdocs/uml/engine-execution.png)
+- [Workflow document model (PlantUML)](./workdocs/uml/diagram.puml)
+- [Engine execution flow (PlantUML)](./workdocs/uml/engine-execution.puml)

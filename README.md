@@ -79,7 +79,7 @@ src/
 │   │   ├── constants.ts  # GraphKeys, statuses, visual states, event types
 │   │   ├── reader.ts     # metadata readers (ports, nodes, workflows)
 │   │   └── snapshot.ts   # frontend-safe execution snapshots
-│   └── ui/               # framework-neutral view models for the graph UI
+│   └── ui/               # shared UI metadata keys consumed by @decaf-ts/ui-decorators/graph
 ├── node/       # engine-neutral built-in @node classes, one folder per node: node/<category>/<sub>/<node>/node.ts
 │               # (triggers, flow, data, io, storage, devops, comms, utility, boundary)
 ├── engine/     # execution engine (planning, validation, auth, credentials, loops, pinning, runs, store, catalog)
@@ -119,12 +119,12 @@ classes exported from the main entry point are in-process test doubles, not prod
 
 #### Architecture
 
-The canonical document model and the engine execution flow are rendered from the PlantUML sources in
-`workdocs/uml/` (sources alongside the images):
+The canonical document model and the engine execution flow are maintained as PlantUML sources under
+`workdocs/uml/`; `npm run uml` renders them to PNGs in `workdocs/resources/` (generated images are
+not committed):
 
-![Workflow document model](./workdocs/uml/diagram.png)
-
-![Engine execution flow](./workdocs/uml/engine-execution.png)
+- [Workflow document model (PlantUML)](./workdocs/uml/diagram.puml)
+- [Engine execution flow (PlantUML)](./workdocs/uml/engine-execution.puml)
 
 
 ### How to Use
@@ -140,6 +140,7 @@ The canonical document model and the engine execution flow are rendered from the
   - [VSCode(ium)](./workdocs/tutorials/For%20Developers.md#visual-studio-code-vscode)
   - [WebStorm](./workdocs/tutorials/For%20Developers.md#webstorm)
 - [Considerations](./workdocs/tutorials/For%20Developers.md#considerations)
+- [FAQ and known issues](#faq-and-known-issues)
 
 #### Installation
 
@@ -289,18 +290,28 @@ and invokes the instance `execute` (the built-in registrations hydrate the execu
 import {
   GraphNodeCatalogue,
   defineGraphNode,
+  graphNodeConfig,
   registerBuiltInGraphNodes,
 } from "@decaf-ts/as-graph";
 import { graphNodeManifest } from "@decaf-ts/as-graph/shared";
+import type { Constructor } from "@decaf-ts/decoration";
 import { DoubleNode } from "./double-node";
 
 const catalogue = new GraphNodeCatalogue();
 registerBuiltInGraphNodes(catalogue); // the built-in node kinds
 catalogue.register(
   defineGraphNode({
-    manifest: graphNodeManifest(DoubleNode, { name: "Double" }),
+    // GraphNode subclasses inherit a protected constructor; the manifest
+    // compiler only reads decorator metadata, so widen the class type here.
+    manifest: graphNodeManifest(DoubleNode as unknown as Constructor, {
+      name: "Double",
+    }),
     executor: {
-      execute: (request, context) => new DoubleNode().execute(request, context),
+      execute: (request, context) =>
+        DoubleNode.instantiate(graphNodeConfig(context.node)).execute(
+          request,
+          context
+        ),
     },
   })
 );
@@ -337,7 +348,7 @@ enforced against the executing node kind. Provider selection prefers a host-supp
 and hosts wire the resolver by passing `GraphNodeCredentialServices` as the engine's `nodeCredentials`. A missing/unconfigured
 resolver fails closed with `GRAPH_CREDENTIAL_SERVICE_UNAVAILABLE` and an unsupported provider with
 `GRAPH_CREDENTIAL_PROVIDER_UNSUPPORTED`; secrets are never stored in workflow documents. The
-PostgreSQL, MySQL, and Microsoft SQL kinds require the matching TypeORM driver (`pg`, `mysql2`, `mssql`), all three declared as optional dependencies. The Comms, DevOps, and IO kinds delegate to the service classes in `@decaf-ts/integrations` where applicable (`comms/{slack,telegram,teams,gmail,email,discord,whatsapp,outlook}`, `devops/{github,gitlab}`, `core.devops.ftp` via `@decaf-ts/integrations/sftp`, `io/{google-sheets,airtable,graphql,confluence,jira,google-docs,microsoft-excel,microsoft-sharepoint}`, and `core.io.googleCalendar` via `@decaf-ts/integrations/calendar/google-calendar`); the Stage 5 stream triggers connect directly through their thin client libraries — `core.trigger.rabbitmq`/`core.storage.rabbitmq` over `amqplib`, `core.trigger.redis` over the `@decaf-ts/integrations/redis` adapter (same connection handling as `core.storage.redis`), `core.trigger.sse` over the `eventsource` client, and `core.trigger.postgres` over `pg` with the same TLS policy as `core.storage.postgres`. `core.devops.crypto` and `core.devops.jwt` use `@decaf-ts/crypto`, `core.devops.executeCommand` runs a local `child_process`, and `core.io.spreadsheetFile` is local parsing/writing with no network service.
+PostgreSQL, MySQL, and Microsoft SQL kinds require the matching TypeORM driver (`pg`, `mysql2`, `mssql`); like `amqplib`, `eventsource`, `pdf-parse`, `isolated-vm` and the cloud blob SDKs, these are declared as `devDependencies` for this repo's tests, not `dependencies`/`optionalDependencies`, so a consuming host must install the driver packages it uses. The Comms, DevOps, and IO kinds delegate to the service classes in `@decaf-ts/integrations` where applicable (`comms/{slack,telegram,teams,gmail,email,discord,whatsapp,outlook}`, `devops/{github,gitlab}`, `core.devops.ftp` via `@decaf-ts/integrations/sftp`, `io/{google-sheets,airtable,graphql,confluence,jira,google-docs,microsoft-excel,microsoft-sharepoint}`, and `core.io.googleCalendar` via `@decaf-ts/integrations/calendar/google-calendar`); the Stage 5 stream triggers connect directly through their thin client libraries — `core.trigger.rabbitmq`/`core.storage.rabbitmq` over `amqplib`, `core.trigger.redis` over the `@decaf-ts/integrations/redis` adapter (same connection handling as `core.storage.redis`), `core.trigger.sse` over the `eventsource` client, and `core.trigger.postgres` over `pg` with the same TLS policy as `core.storage.postgres`. `core.devops.crypto` and `core.devops.jwt` use `@decaf-ts/crypto`, `core.devops.executeCommand` runs a local `child_process`, and `core.io.spreadsheetFile` is local parsing/writing with no network service.
 
 There is no structural `parallel` node kind: the graph itself parallelizes on multiple connections
 to an output port (native fan-out) and syncs on multiple connections into an input port (native
@@ -515,6 +526,7 @@ time. Selection is **per workflow, resolved once at run admission**, never per n
 
 ```typescript
 import { Model, model } from "@decaf-ts/decorator-validation";
+import type { Constructor } from "@decaf-ts/decoration";
 import {
   config,
   graph,
@@ -537,7 +549,11 @@ import {
 @model()
 export class NightlyEtlWorkflow extends Model {}
 
-const document = graphDecoratedWorkflowCompiler(NightlyEtlWorkflow);
+// `@model()` classes have a protected constructor; the compiler reads only
+// decorator metadata, so widen the class type here.
+const document = graphDecoratedWorkflowCompiler(
+  NightlyEtlWorkflow as unknown as Constructor
+);
 // document.settings.execution holds a JSON-safe {$resolver} reference + literal snapshot
 ```
 
@@ -1544,10 +1560,13 @@ import {
   graphVisualStyleOf,
   graphCategoryStyleOf,
 } from "@decaf-ts/as-graph/shared";
+import type { Constructor } from "@decaf-ts/decoration";
 import { DoubleNode } from "./double-node";
 
 // Render a palette from the same manifests the backend executes.
-const manifest = graphNodeManifest(DoubleNode, { name: "Double" });
+const manifest = graphNodeManifest(DoubleNode as unknown as Constructor, {
+  name: "Double",
+});
 
 // Build or load the canonical document the backend will run.
 const document = graphWorkflowDocumentDeserializer(savedJson);
@@ -1556,13 +1575,16 @@ const document = graphWorkflowDocumentDeserializer(savedJson);
 const style = graphVisualStyleOf(event.payload.state);
 ```
 
-`shared/ui` adds framework-neutral view models (`GraphNodeView`, `GraphWorkflowView`) that project
-manifests, documents and engine run results into DOM-free render inputs.
+`shared/ui` exports only the shared UI metadata keys (`UIKeys`) that the graph reader inspects on
+`@uielement`/`@uiprop` decoration; the framework-neutral view-model projections (`GraphNodeView`,
+`GraphWorkflowView`) were retired and the canonical execution-state mapper lives in
+`@decaf-ts/ui-decorators/graph`.
 
 #### NestJS
 
 `GraphExecutionModule.forRoot(options)` wires the engine into a NestJS app: the node catalogue API
-(`GET /graph/node-types`, `GET /graph/node-types/:kind`, `POST /graph/node-types/:kind/resolve`), canonical
+(`GET /graph/node-types`, `GET /graph/node-types/:kind`, `GET /graph/node-types/:kind/icon`,
+`POST /graph/node-types/:kind/resolve`, `POST /graph/node-types/:kind/methods/:method`), canonical
 workflow persistence (`PUT|GET /graph/workflows/:workflowId`, `GET /graph/workflows` ownership-filtered
 summaries, `POST /graph/workflows/validate`), the asynchronous run lifecycle (`POST /graph/runs` → `202`,
 `GET /graph/workflows/:workflowId/runs` per-workflow run listing — with optional
@@ -1570,8 +1592,10 @@ summaries, `POST /graph/workflows/validate`), the asynchronous run lifecycle (`P
 when the active backend is mastra and the workflow is mastra-owned, serving the
 owner-scoped agent run-metrics page envelope `{ data, current, total, count }`
 through the metrics gateway instead of local run rows,
+`GET /graph/runs/:runId`, `GET /graph/runs/:runId/binary/:binaryId`,
 `GET /graph/runs/:runId/events` SSE,
-`DELETE /graph/runs/:runId`, single-node `POST /graph/test-steps`, n8n-style
+`DELETE /graph/runs/:runId` (cancel; `?purge=true` deletes a finished run), single-node
+`POST /graph/test-steps`, n8n-style
 `POST|DELETE /graph/runs/:runId/nodes/:nodeId/pin`), and the read-only engine capability API (`GET /graph/engines`,
 `GET /graph/engines/:engineId`, `GET /graph/engines/:engineId/workflows`,
 `GET /graph/engines/:engineId/workflows/:workflowId`).
@@ -1626,10 +1650,15 @@ an authenticated owner user is rejected with `401`) and can be relaxed to `"opti
 | `initAdapter` / `adapterUser` | Secure-default adapter bootstrap: only `initAdapter: true` installs a standalone `RamAdapter`; otherwise the host must have configured a Decaf adapter via `DecafModule.forRoot(...)`, and construction fails closed with a `GraphStoreError` when none is current |
 | `valueAdapter` | Adapter backing cached/pinned value persistence; falls back to the globally configured adapter (`Adapter.current`) |
 | `runAdapter` | Adapter backing run and run-event persistence; falls back to `valueAdapter`, then to `Adapter.current`. Runs and run events always persist through the adapter-backed `@repository()` stores (`RamGraphRunStore` / `RamGraphRunEventStore`) — never a process-local map |
+| `backend` / `backendFactory` | The active `GraphExecutionBackend` (must already be registered under its flavour) or an async factory that constructs and registers it at boot (used when host wiring is async, e.g. the Mastra runtime); `backend` wins when both are set |
 | `drivers` / `defaultEngineId` / `knownDriverIds` | Host-enabled additional `GraphExecutionBackend`s made routable at admission for per-workflow driver selection (SAA-4579), the deployment default driver id, and driver ids recognised even when unregistered; when `drivers` is omitted only `backend` is routable. Global `GraphExecutionBackendRegistry` entries are not implicitly routable. |
 | `seedWorkflows` | Canonical workflow documents seeded into the active backend at boot through the backend's `seedWorkflows` seam (see [Workflow seeding](#workflow-seeding)) |
 | `credentialAuthorizer` | Stage-8 credential existence/authorization hook wired into the engine's document validator; without it, credential checks are shape/type-only. Any configured authorizer (including one supplied via a prebuilt `documentValidator`) marks the validator context-dependent and disables the engine's per-document preparation cache. |
+| `nodeCredentials` | Ctx-bound credential/secret services (`GraphNodeCredentialServices`) used by credential-bearing nodes; omitted means credential-requiring nodes fail closed |
+| `binaryStore` | Where workflow binaries are stored: a `GraphBinaryStore` (e.g. `BlobGraphBinaryStore`), `false` for inline binaries, or unset for the engine's in-process store |
 | `authHandler` | `AuthHandler` class installed via `DecafAuthModule.forRoot` (the for-nest pattern; typical values: `KeycloakAuthHandler` / `KeycloakNamespaceAuthHandler` from `@decaf-ts/integrations/nest`). It primes every request context with the authenticated `user` / `roles` / `namespaces` / `organization`, which `GraphAuthValidator` authorizes each workflow and node against |
+| `auth` | Engine auth enforcement: `"auto"` (default) enables authorization exactly when `authHandler` is a Keycloak handler, `"enabled"` always enforces, `"disabled"` never enforces |
+| `authMatch` | Namespace comparison policy forwarded to the engine (`inherit` default / `exact`) |
 | `authGlobal` | When `true` (default when `authHandler` is set), the auth interceptor is registered globally; `false` installs the handler without a global interceptor (routes opt in with `@Auth()`) |
 | `authLogAccess` | When `true` (and `authHandler` is set), the handler emits OCSF-style access logs |
 | `catalogue` / `workflows` / `runs` | Per-API authentication enforcement plus backend-enforced rate limits (`resolve`/`methods`) and document/run resource limits |
@@ -1944,6 +1973,64 @@ produces module-resolution failures that are install gaps, not product regressio
 Run the install with devDependencies enabled (`NODE_ENV=development npm install`) before treating
 those failures as defects.
 
+#### FAQ and known issues
+
+**Why does `engine.boot({ registry })` throw `GRAPH_VALUE_ADAPTER_MISSING`?**
+The engine needs a Decaf adapter for cached/pinned values. Pass `valueAdapter` (for example
+`await createRamGraphAdapter()` in tests or a durable adapter in production) or configure a current
+adapter with `Adapter.setCurrent(...)` / `DecafModule.forRoot(...)` before booting.
+
+**Why does a code node or expression fail with `GRAPH_CODE_SANDBOX_NOT_CONFIGURED`?**
+No `codeSandboxEvaluator` is configured. Provide one on `GraphExecutionEngineConfig`
+(the built-in `IsolatedVmCodeSandboxEvaluator` requires the `isolated-vm` devDependency/host
+dependency to be installed).
+
+**Why does a Mastra host fail to boot with `GRAPH_MASTRA_CREDENTIALS_UNAVAILABLE` or observability errors?**
+The Mastra observability lane is enabled by default and fails closed when the langfuse credential
+environment variables are missing. For local development set `MASTRA__OBSERVABILITY__ENABLED=false`;
+for real runs put the credential values in the git-ignored `.env.secret` and keep only their
+variable names in configuration. A `pg`/`pgvector`/credentialed `redis` connection must use a
+`credentialRef`; plaintext credential fields in `connection` are rejected with
+`GRAPH_MASTRA_PLAIN_CREDENTIAL_REFUSED`.
+
+**Why does a workflow with `core.agent.*` or `core.io.browser` fail with `GRAPH_LOCAL_UNSUPPORTED_NODE_KIND`?**
+Those kinds are Mastra-only. Boot `MastraGraphExecutionBackend` (or select the mastra driver), and
+import the node registry from `@decaf-ts/as-graph/mastra/nodes`. The local engine intentionally
+loads zero `@mastra` modules.
+
+**Why is my credential check skipped on a repeated run, or why did caching stop?**
+The engine caches validation/planning by document object identity unless the effective validator is
+context-dependent. Configuring a `credentialAuthorizer` (top-level or inside a prebuilt
+`documentValidator`) disables that cache so stage-8 credential checks re-run on every execution.
+
+**Why do the `pg`/`mysql2`/`mssql`/`amqplib`/`pdf-parse` nodes fail to import?**
+These optional client packages are `devDependencies` here and are not installed automatically for a
+consumer. Install the package used by the node kinds your workflow executes.
+
+**Why does `npm run start:backend` fail after editing source?**
+The `start:backend*` scripts run the compiled `lib/cjs/nest/graph/main.cjs`. Run `npm run build`
+first.
+
+**Why does the Dagster host answer `501` for workflow listing?**
+Dagster is read-only and lists deployed jobs only; without a `DagsterClient` constructed from
+`DAGSTER_GRAPHQL_URL` (or with no seeded jobs) the catalogue reports `NOT_SUPPORTED` (`501`).
+
+**Why do integration tests skip instead of failing?**
+Most live suites need the Docker service matrix (`npm run prepare-it-tests`) or external SaaS
+credentials. Without them the suites skip honestly and name the missing environment variable; the
+behavioural vendor suites still run against loopback stubs.
+
+**Why does `NODE_ENV=production npm install` break tests/docs?**
+npm omits `devDependencies` under `NODE_ENV=production`, removing packages such as `@nestjs/testing`,
+`eslint` and `@decaf-ts/utils` that the test/doc lanes need. Reinstall with development dependencies
+enabled.
+
+**Known issues**
+- Generated images under `workdocs/uml/` are git-ignored; contribute or review the `.puml` sources.
+- `@decaf-ts/as-graph`'s optional driver packages are not declared as optional peers (only the
+  `@mastra/*` packages are); consumers must install the drivers for the node families they use.
+- The root-level `workdocs/reports/` and coverage HTML are generated artifacts, not source.
+
 
 ### Related
 
@@ -1970,11 +2057,11 @@ those failures as defects.
 
 ## Getting help
 
-If you have bug reports, questions or suggestions, please [create a new issue](https://github.com/decaf-ts/ts-workspace/issues/new/choose).
+If you have bug reports, questions or suggestions, please [create a new issue](https://github.com/decaf-ts/as-graph/issues/new/choose).
 
 ## Contributing
 
-I am grateful for any contributions made to this project. Please read [this](./workdocs/98-Contributing.md) to get started.
+I am grateful for any contributions made to this project. Please read [this](./workdocs/tutorials/Contributing.md) to get started.
 
 ## Supporting
 
