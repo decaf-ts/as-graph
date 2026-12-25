@@ -32,40 +32,113 @@ function resolveModel<M extends Model>(model: GraphModelLike<M>): Constructor<M>
 }
 
 /**
- * Lists every decorated property of a constructor, inherited ones first.
+ * Resolves a constructor at one inheritance level to the canonical constructor
+ * Decaf metadata is keyed by.
  *
- * `Metadata.properties` answers from the constructor's own property index as
- * soon as that index is non-empty, so a node class that declares properties of
- * its own shadows the ports, fields and state its base class declares (a
- * storage node extending a shared base lost the base's `operation` input and
- * every output). Walking the prototype chain and merging each level restores
- * the inherited declarations, base class first so a base's default data input
- * keeps its position ahead of the subclass's configuration fields.
+ * `@model()` wraps an authored class in a constructor whose metadata is stored
+ * under the canonical constructor returned by `Metadata.constr`. Returns
+ * `undefined` for non-functions and for the built-in `Function` and `Object`
+ * constructors and prototypes, which terminate the inheritance walk.
  *
- * @param resolved - The constructor whose decorated properties are listed.
- * @returns The property names, base-class declarations first, without
- * duplicates, minus the properties the class drops with
- * `@node({ omitPorts })`.
+ * @param {unknown} candidate - The candidate constructor at one inheritance level.
+ * @returns {Constructor<Model> | undefined} The canonical constructor, or `undefined` when the level is not a model constructor.
  */
-function graphPropertiesOf(resolved: Constructor<Model>): string[] {
+function canonicalConstructorOf(
+  candidate: unknown
+): Constructor<Model> | undefined {
+  if (
+    typeof candidate !== "function" ||
+    candidate === Function ||
+    candidate === Function.prototype ||
+    candidate === Object ||
+    candidate === Object.prototype
+  ) {
+    return undefined;
+  }
+  const canonical = Metadata.constr(candidate as Constructor<Model>);
+  return (typeof canonical === "function" ? canonical : candidate) as Constructor<Model>;
+}
+
+/**
+ * Builds the inheritance chain of a constructor, base class first,
+ * canonicalizing every level through `Metadata.constr`.
+ *
+ * An `@model()` class decorator replaces the authored constructor with a
+ * wrapper whose static prototype chain stops at `Function.prototype`, so a raw
+ * prototype walk misses the authored base class and its metadata (whose storage
+ * is keyed by the canonical constructor). Canonicalizing each level before
+ * stepping to `Object.getPrototypeOf(canonical)` restores the full chain; a
+ * visited set prevents cycles.
+ *
+ * @param {Constructor<Model>} resolved - The resolved concrete constructor whose inheritance chain is built.
+ * @returns {Array<Constructor<Model>>} The canonical constructors, base class first and the input class last.
+ */
+function graphConstructorChain(
+  resolved: Constructor<Model>
+): Constructor<Model>[] {
   const chain: Constructor<Model>[] = [];
-  let current: unknown = resolved;
-  while (typeof current === "function" && current !== Function.prototype) {
-    chain.unshift(current as Constructor<Model>);
-    current = Object.getPrototypeOf(current);
+  const visited = new Set<Constructor<Model>>();
+  let current: unknown = resolveModel(resolved);
+  while (true) {
+    const canonical = canonicalConstructorOf(current);
+    if (!canonical || visited.has(canonical)) break;
+    visited.add(canonical);
+    chain.unshift(canonical);
+    current = Object.getPrototypeOf(canonical);
   }
-  // A subclass may drop inherited properties (`@node({ omitPorts })`).
-  let omitted: readonly string[];
-  try {
-    omitted =
-      (Metadata.get(resolved, GraphKeys.NODE) as GraphNodeMetadata | undefined)
-        ?.omitPorts ?? [];
-  } catch {
-    omitted = [];
-  }
-  const seen = new Set<string>(omitted);
-  const result: string[] = [];
-  for (const ctor of chain) {
+  return chain;
+}
+
+/**
+ * Reads a metadata entry from every constructor in the canonical inheritance
+ * chain and merges the results base class first.
+ *
+ * Missing or unreadable entries are skipped. When
+ * `Metadata.mergeMetadataChain` is available it merges the collected values;
+ * otherwise the most derived (last) value wins.
+ *
+ * @template T The metadata value type.
+ * @param {Constructor<Model>} resolved - The resolved concrete constructor to read metadata for.
+ * @param {string} key - The metadata key to read at each chain level.
+ * @returns {T | undefined} The merged metadata value, or `undefined` when no level declares it.
+ */
+function graphMetadataOf<T>(
+  resolved: Constructor<Model>,
+  key: string
+): T | undefined {
+  const values = graphConstructorChain(resolved)
+    .map((ctor) => {
+      try {
+        return Metadata.get(ctor, key);
+      } catch {
+        return undefined;
+      }
+    })
+    .filter((value) => value !== undefined);
+  if (!values.length) return undefined;
+  const merge = (Metadata as any).mergeMetadataChain;
+  return (typeof merge === "function"
+    ? merge.call(Metadata, values)
+    : values[values.length - 1]) as T | undefined;
+}
+
+/**
+ * Maps every decorated property of a constructor's canonical inheritance chain
+ * to the constructor that declares it.
+ *
+ * The chain is visited base class first, and each level's
+ * `Metadata.properties` entries overwrite earlier owners, so a property
+ * redeclared by a subclass is attributed to that subclass while inherited
+ * properties stay attributed to the base class that declares them.
+ *
+ * @param {Constructor<Model>} resolved - The resolved concrete constructor whose property owners are collected.
+ * @returns {Map<string, Constructor<Model>>} Property names mapped to their declaring canonical constructor, in declaration order.
+ */
+function graphDeclaredPropertyOwnersOf(
+  resolved: Constructor<Model>
+): Map<string, Constructor<Model>> {
+  const owners = new Map<string, Constructor<Model>>();
+  for (const ctor of graphConstructorChain(resolved)) {
     let properties: unknown[] | undefined;
     try {
       properties = Metadata.properties(ctor);
@@ -73,11 +146,80 @@ function graphPropertiesOf(resolved: Constructor<Model>): string[] {
       properties = undefined;
     }
     for (const property of properties ?? []) {
-      const key = String(property);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      result.push(key);
+      owners.set(String(property), ctor);
     }
+  }
+  return owners;
+}
+
+/**
+ * Finds the canonical constructor that declares a decorated property on a
+ * constructor's inheritance chain.
+ *
+ * @param {Constructor<Model>} resolved - The resolved concrete constructor to search.
+ * @param {string} property - The property key whose declaring constructor is looked up.
+ * @returns {Constructor<Model>} The declaring canonical constructor, or `resolved` when no chain level declares the property.
+ */
+function graphPropertyOwnerOf(
+  resolved: Constructor<Model>,
+  property: string
+): Constructor<Model> {
+  return graphDeclaredPropertyOwnersOf(resolved).get(property) ?? resolved;
+}
+
+/**
+ * Returns the property names a node class drops through
+ * `@node({ omitPorts })`, reading node metadata across its canonical
+ * inheritance chain.
+ *
+ * @param {Constructor<Model>} resolved - The resolved concrete constructor whose omitted ports are read.
+ * @returns {Set<string>} The omitted property names; empty when none are declared or metadata is unreadable.
+ */
+function graphOmittedPortsOf(
+  resolved: Constructor<Model>
+): Set<string> {
+  let omitted: readonly string[];
+  try {
+    omitted =
+      (graphMetadataOf<GraphNodeMetadata>(resolved, GraphKeys.NODE)
+        ?.omitPorts as readonly string[] | undefined) ?? [];
+  } catch {
+    omitted = [];
+  }
+  return new Set(omitted);
+}
+
+/**
+ * Lists every decorated property of a constructor and its inherited base
+ * classes, inherited ones first.
+ *
+ * `Metadata.properties` answers from the constructor's own property index as
+ * soon as that index is non-empty, so a node class that declares properties of
+ * its own shadows the ports, fields and state its base class declares (a
+ * storage node extending a shared base lost the base's `operation` input and
+ * every output). Walking the inheritance chain with every constructor
+ * canonicalized through `Metadata.constr` — so `@model()` wrappers resolve back
+ * to the authored base class whose metadata they carry — and merging each
+ * level's declared properties restores the inherited declarations, base class
+ * first so a base's default data input keeps its position ahead of the
+ * subclass's configuration fields.
+ *
+ * The same canonical chain attributes each property to its declaring
+ * constructor: port, state, field, UI, and validation metadata readers query
+ * that declaring owner rather than the resolved subclass, which is required for
+ * decorated node subclasses (for example `core.agent.subAgent` extending
+ * `AgentNode`) to inherit their base class's metadata.
+ *
+ * @param {Constructor<Model>} resolved - The resolved constructor whose decorated properties are listed.
+ * @returns {string[]} The property names, base-class declarations first, without duplicates, minus the properties the class drops with `@node({ omitPorts })`.
+ */
+function graphPropertiesOf(resolved: Constructor<Model>): string[] {
+  // A subclass may drop inherited properties (`@node({ omitPorts })`).
+  const omitted = graphOmittedPortsOf(resolved);
+  const result: string[] = [];
+  for (const key of graphDeclaredPropertyOwnersOf(resolved).keys()) {
+    if (omitted.has(key)) continue;
+    result.push(key);
   }
   return result;
 }
@@ -153,12 +295,16 @@ function prefixGraphPortPath(
 
 /**
  * Returns the `@node()` metadata for a constructor, when present.
+ *
+ * Reads across the canonicalized inheritance chain and merges the values base
+ * class first, so a decorated node subclass inherits its base class's node
+ * metadata with any subclass overrides applied on top.
  */
 export function graphNodeMetadataOf<M extends Model>(
   model: GraphModelLike<M>
 ): GraphNodeMetadata | undefined {
   const resolved = resolveModel(model);
-  return Metadata.get(resolved, GraphKeys.NODE) as GraphNodeMetadata | undefined;
+  return graphMetadataOf<GraphNodeMetadata>(resolved, GraphKeys.NODE);
 }
 
 /**
@@ -188,22 +334,49 @@ export function graphExecutionMetadataOf<M extends Model>(
 }
 
 /**
+ * Reads the `@port()` metadata for a property from the canonical constructor
+ * that declares it, merging across that constructor's inheritance chain.
+ *
+ * @param {Constructor<Model>} owner - The canonical constructor that declares the property.
+ * @param {string} property - The property key to read port metadata for.
+ * @returns {GraphPortMetadata | undefined} The port metadata, or `undefined` when none is declared.
+ */
+function graphPortMetadataForOwner(
+  owner: Constructor<Model>,
+  property: string
+): GraphPortMetadata | undefined {
+  return graphMetadataOf<GraphPortMetadata>(
+    owner,
+    Metadata.key(GraphKeys.PORT, property)
+  );
+}
+
+/**
  * Returns the `@port()` metadata for a property, when present.
  *
+ * Resolves the property to its declaring canonical constructor first, so
+ * inherited ports are read from the base class that declares them rather than
+ * from the decorated subclass.
+ *
+ * @template M The graph model type.
+ * @param {GraphModelLike<M>} model - The node class or an instance of it.
  * @param {string} property - The property key to read port metadata for.
+ * @returns {GraphPortMetadata | undefined} The port metadata, or `undefined` when none is declared.
  */
 export function graphPortMetadataOf<M extends Model>(
   model: GraphModelLike<M>,
   property: keyof M | string
 ): GraphPortMetadata | undefined {
   const resolved = resolveModel(model);
-  return Metadata.get(resolved, Metadata.key(GraphKeys.PORT, String(property))) as
-    | GraphPortMetadata
-    | undefined;
+  const owner = graphPropertyOwnerOf(resolved, String(property));
+  return graphPortMetadataForOwner(owner, String(property));
 }
 
 /**
  * Returns the `@state()` metadata for a property, when present.
+ *
+ * Resolves the property to its declaring canonical constructor first, so
+ * inherited state metadata is read from the class that declares the property.
  *
  * @param {string} property - The property key to read state metadata for.
  */
@@ -212,9 +385,11 @@ export function graphStateMetadataOf<M extends Model>(
   property: keyof M | string
 ): GraphStateMetadata | undefined {
   const resolved = resolveModel(model);
-  return Metadata.get(resolved, Metadata.key(GraphKeys.STATE, String(property))) as
-    | GraphStateMetadata
-    | undefined;
+  const owner = graphPropertyOwnerOf(resolved, String(property));
+  return graphMetadataOf<GraphStateMetadata>(
+    owner,
+    Metadata.key(GraphKeys.STATE, String(property))
+  );
 }
 
 /**
@@ -259,12 +434,13 @@ function schemaGroupPorts(
   direction: PortDirection,
   visited: Set<Constructor<Model>> = new Set()
 ): GraphPortDefinition[] | undefined {
-  const graph = graphPortMetadataOf(resolved, propertyKey);
+  const owner = graphPropertyOwnerOf(resolved, propertyKey);
+  const graph = graphPortMetadataForOwner(owner, propertyKey);
   if (!graph?.schema) return undefined;
-  const validation = (Metadata as any).validationFor(resolved, propertyKey) as
+  const validation = (Metadata as any).validationFor(owner, propertyKey) as
     | Record<string, any>
     | undefined;
-  const nestedModel = resolveNestedModelConstructor(resolved, propertyKey, validation);
+  const nestedModel = resolveNestedModelConstructor(owner, propertyKey, validation);
   if (!nestedModel) return undefined;
   if (visited.has(nestedModel)) return []; // cycle guard — stop recursing
   const nextVisited = new Set(visited);
@@ -277,29 +453,30 @@ function schemaGroupPorts(
 function graphPortDefinitionOfInternal(
   resolved: Constructor<Model>,
   propertyKey: string,
-  visited: Set<Constructor<Model>> = new Set()
+  visited: Set<Constructor<Model>> = new Set(),
+  owner: Constructor<Model> = graphPropertyOwnerOf(resolved, propertyKey)
 ): GraphPortDefinition | undefined {
-  const graph = graphPortMetadataOf(resolved, propertyKey);
+  const graph = graphPortMetadataForOwner(owner, propertyKey);
   if (!graph) return undefined;
 
   // Schema port group (@input / @output on a Schema-typed property): the
   // carrier is not a port — its Schema's matching-direction ports are spliced
   // into the parent by graphPortsOfInternal. The singular reader returns
   // undefined for the carrier.
-  const validation = (Metadata as any).validationFor(resolved, propertyKey) as
+  const validation = (Metadata as any).validationFor(owner, propertyKey) as
     | Record<string, any>
     | undefined;
-  const nestedModel = resolveNestedModelConstructor(resolved, propertyKey, validation);
+  const nestedModel = resolveNestedModelConstructor(owner, propertyKey, validation);
   if (graph.schema && nestedModel) return undefined;
 
-  const element = ((Model as any).uiElementOf(resolved, propertyKey) ||
+  const element = ((Model as any).uiElementOf(owner, propertyKey) ||
     undefined) as Record<string, any> | undefined;
   const uiProp = (Model as any).uiDecorationOf(
-    resolved,
+    owner,
     propertyKey,
     UIKeys.PROP
   ) as Record<string, any> | undefined;
-  const designType = Metadata.type(resolved, propertyKey);
+  const designType = Metadata.type(owner, propertyKey);
   const typeName = asString(
     graph.type ??
       validation?.[ValidationKeys.TYPE]?.customTypes?.[0]?.name ??
@@ -328,7 +505,7 @@ function graphPortDefinitionOfInternal(
     label: pickLabel(element, uiProp, propertyKey),
     type: typeName?.toLowerCase(),
     required: !!validation?.[ValidationKeys.REQUIRED],
-    hidden: !!(Model as any).uiIsHidden(resolved, propertyKey),
+    hidden: !!(Model as any).uiIsHidden(owner, propertyKey),
     designType: designType?.name,
     element,
     prop: uiProp,
@@ -355,10 +532,12 @@ function graphPortsOfInternal(
   visited: Set<Constructor<Model>> = new Set()
 ): GraphPortDefinition[] {
   const properties = graphPropertiesOf(resolved);
+  const owners = graphDeclaredPropertyOwnersOf(resolved);
   const result: GraphPortDefinition[] = [];
   for (const property of properties) {
     const key = String(property);
-    const graph = graphPortMetadataOf(resolved, key);
+    const owner = owners.get(key) ?? resolved;
+    const graph = graphPortMetadataForOwner(owner, key);
     // Schema port group: splice the Schema's matching-direction ports
     // (unprefixed) instead of emitting the carrier.
     if (graph?.schema) {
@@ -368,7 +547,7 @@ function graphPortsOfInternal(
         continue;
       }
     }
-    const port = graphPortDefinitionOfInternal(resolved, key, visited);
+    const port = graphPortDefinitionOfInternal(resolved, key, visited, owner);
     if (port) result.push(port);
   }
   return result;
@@ -414,25 +593,27 @@ function graphFieldsOfInternal(
   // Property initializers are the field defaults (R8); they exist only on an
   // instance.
   const defaults = fieldDefaultsOf(resolved);
+  const owners = graphDeclaredPropertyOwnersOf(resolved);
   for (const key of graphPropertiesOf(resolved)) {
-    const graph = graphPortMetadataOf(resolved, key);
-    const validation = (Metadata as any).validationFor(resolved, key) as
+    const owner = owners.get(key) ?? resolved;
+    const graph = graphPortMetadataForOwner(owner, key);
+    const validation = (Metadata as any).validationFor(owner, key) as
       | Record<string, any>
       | undefined;
     if (graph) {
       if (!graph.schema) continue;
-      const nested = resolveNestedModelConstructor(resolved, key, validation);
+      const nested = resolveNestedModelConstructor(owner, key, validation);
       if (nested) result.push(...graphFieldsOfInternal(nested, visited));
       continue;
     }
-    const element = ((Model as any).uiElementOf(resolved, key) ||
+    const element = ((Model as any).uiElementOf(owner, key) ||
       undefined) as Record<string, any> | undefined;
     if (!element) continue;
-    if ((Model as any).uiIsHidden(resolved, key)) continue;
-    const uiProp = (Model as any).uiDecorationOf(resolved, key, UIKeys.PROP) as
+    if ((Model as any).uiIsHidden(owner, key)) continue;
+    const uiProp = (Model as any).uiDecorationOf(owner, key, UIKeys.PROP) as
       | Record<string, any>
       | undefined;
-    const designType = Metadata.type(resolved, key);
+    const designType = Metadata.type(owner, key);
     const typeName = asString(
       validation?.[ValidationKeys.TYPE]?.customTypes?.[0]?.name ??
         element?.props?.type ??
@@ -545,14 +726,16 @@ function resolvePortGroups(
   const declaredByProperty = new Map(declared.map((g) => [g.property, g]));
   const groups: GraphPortGroupMetadata[] = [];
   const properties = graphPropertiesOf(resolved);
+  const owners = graphDeclaredPropertyOwnersOf(resolved);
   for (const property of properties) {
     const key = String(property);
-    const portMeta = graphPortMetadataOf(resolved, key);
+    const owner = owners.get(key) ?? resolved;
+    const portMeta = graphPortMetadataForOwner(owner, key);
     if (!portMeta?.schema) continue;
-    const validation = (Metadata as any).validationFor(resolved, key) as
+    const validation = (Metadata as any).validationFor(owner, key) as
       | Record<string, any>
       | undefined;
-    const nestedModel = resolveNestedModelConstructor(resolved, key, validation);
+    const nestedModel = resolveNestedModelConstructor(owner, key, validation);
     if (!nestedModel) continue; // not Schema-typed — not a group
     const declaredGroup = declaredByProperty.get(key);
     groups.push(
