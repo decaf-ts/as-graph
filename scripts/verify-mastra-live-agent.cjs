@@ -16,7 +16,7 @@
  *      owns the tool), through a delegation hook that rewrites the prompt.
  *
  * Token use is bounded on purpose: one-line prompts and instructions, a
- * 64-token output cap, at most three model steps per agent, three workflows.
+ * 256-token output cap, at most three model steps per agent, three workflows.
  * A real mastra Agent loop needs ESM-only dependencies Jest cannot load, so
  * this is a plain Node script.
  *
@@ -41,7 +41,7 @@ const MODEL_ID = "DeepSeek-V4.1-Flash";
 const MODEL_ADAPTER = { provider: PROVIDER, modelId: MODEL_ID };
 /** Hard caps applied to every agent call of this script. */
 const AGENT_OPTIONS = {
-  defaultOptions: { maxSteps: 3, modelSettings: { maxOutputTokens: 64 } },
+  defaultOptions: { maxSteps: 3, modelSettings: { maxOutputTokens: 256 } },
 };
 
 function resolveValue(value) {
