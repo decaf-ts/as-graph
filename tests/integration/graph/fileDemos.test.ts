@@ -123,12 +123,21 @@ describe("fixture-spreadsheet-files — files on the binary side, rows in the da
 
 describe("fixture-http-file-download — HTTP file response and file upload", () => {
   const CSV = "sku,qty\nbolt,4\nnut,9\n";
+  const EGRESS_ENV = "DECAF_EGRESS_ALLOW_PRIVATE_HOSTS";
+  let originalEgressEnv: string | undefined;
   let server: Server;
   let baseUrl: string;
   let uploaded: { contentType?: string; body: Buffer } | undefined;
+  const receivedRequests: Array<{
+    method: string | undefined;
+    url: string | undefined;
+  }> = [];
 
   beforeAll(async () => {
+    originalEgressEnv = process.env[EGRESS_ENV];
+    process.env[EGRESS_ENV] = "1";
     server = createServer((request, response) => {
+      receivedRequests.push({ method: request.method, url: request.url });
       if (request.url === "/exports/stock") {
         response.writeHead(200, {
           "content-type": "text/csv; charset=utf-8",
@@ -160,7 +169,12 @@ describe("fixture-http-file-download — HTTP file response and file upload", ()
   });
 
   afterAll(async () => {
-    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    try {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    } finally {
+      if (originalEgressEnv === undefined) delete process.env[EGRESS_ENV];
+      else process.env[EGRESS_ENV] = originalEgressEnv;
+    }
   });
 
   it("downloads the CSV as a file, parses it into rows and uploads the bytes", async () => {
@@ -194,10 +208,19 @@ describe("fixture-http-file-download — HTTP file response and file upload", ()
   });
 
   it("fails the run when the download URL answers with an error status", async () => {
+    receivedRequests.length = 0;
     const { result } = await run(httpFileDownloadDocument, {
       url: `${baseUrl}/missing`,
       uploadUrl: `${baseUrl}/upload`,
-    }).catch((error: unknown) => ({ result: { status: "failed", error } }) as never);
+    });
     expect(result.status).toBe("failed");
+    expect(receivedRequests).toContainEqual({
+      method: "GET",
+      url: "/missing",
+    });
+    expect(result.nodeResults["download"]?.error).toMatchObject({
+      code: "GRAPH_HTTP_REQUEST_FAILED",
+      message: expect.stringContaining("404"),
+    });
   });
 });
