@@ -121,7 +121,20 @@
   "bin": {
     "as-graph-server": "./lib/cjs/nest/graph/main.cjs"
   },
-  "sideEffects": false,
+  "sideEffects": [
+    "./lib/esm/index.js",
+    "./lib/cjs/index.cjs",
+    "./lib/esm/log/LogParameters.js",
+    "./lib/cjs/log/LogParameters.cjs",
+    "./lib/esm/shared/graph/category-styles.js",
+    "./lib/cjs/shared/graph/category-styles.cjs",
+    "./lib/esm/shared/graph/overrides/index.js",
+    "./lib/cjs/shared/graph/overrides/index.cjs",
+    "./lib/esm/shared/graph/overrides/overrides.js",
+    "./lib/cjs/shared/graph/overrides/overrides.cjs",
+    "./lib/esm/mastra/MastraPersistence.js",
+    "./lib/cjs/mastra/MastraPersistence.cjs"
+  ],
   "scripts": {
     "do-install": "NPM_TOKEN=$(cat .npmtoken) npm install",
     "update-dependencies": "PREFIX=\"decaf-ts\"; npm ls | grep \"$PREFIX\" | awk -F/ '{print $NF}' | sed 's/@.*//' | xargs -I package npm update @\"$PREFIX\"/package",

@@ -1,4 +1,12 @@
 import type { GraphExecutionConfig } from "./execution";
+import "./category-styles";
+export {
+  GRAPH_DEFAULT_CATEGORY_STYLE,
+  graphCategoryStyleOf,
+  registerGraphCategoryStyle,
+  resolveEffectiveColor,
+  resolveEffectiveIcon,
+} from "./category-styles";
 
 /**
  * Metadata keys under which graph, node and port metadata are stored.
@@ -328,9 +336,9 @@ export type GraphPortMetadata = {
   metadata?: Record<string, unknown>;
   /**
    * Optional category for `@connection()` ports (e.g. `"model"`, `"memory"`,
-   * `"workspace"`). Connections of the same category share a color and icon
-   * defined by the {@link GRAPH_CATEGORY_STYLE_REGISTRY}. When omitted, the
-   * port inherits the node's color.
+   * `"workspace"`). Connections of the same category share the color and icon
+   * registered for that category (see {@link graphCategoryStyleOf}). When
+   * omitted, the port inherits the node's color.
    */
   category?: string;
   /**
@@ -504,25 +512,6 @@ export interface GraphCategoryStyle {
 }
 
 /**
- * Registry mapping category names to their default style (color + icon).
- * Consumers register categories via {@link registerGraphCategoryStyle}.
- *
- * The engine and renderer resolve the "effective" color/icon for a node by
- * checking the node's explicit `color` / `icon` first, then falling back to
- * the category's style, then a default.
- */
-const GRAPH_CATEGORY_STYLE_REGISTRY: Record<string, GraphCategoryStyle> = {};
-
-/**
- * Default fallback style when no category is registered and no explicit
- * color/icon is set on the node.
- */
-export const GRAPH_DEFAULT_CATEGORY_STYLE: GraphCategoryStyle = {
-  color: "#64748b",
-  icon: "ti-pointer",
-};
-
-/**
  * Fallback node size in pixels when a manifest declares no `width`/`height`
  * (D1, DECAF-50 §4.5). The manifest display remains the authority; this value
  * only fills an absent manifest dimension, never overriding a declared one.
@@ -561,75 +550,6 @@ export function graphNodeSizeOf(
     else height += count * rule.perItem;
   }
   return { width, height };
-}
-
-/**
- * Registers a category style (color + optional icon) in the global registry.
- * Call this at module init time (e.g. in the engine's node declarations) to
- * define the visual style for a category of nodes or connections.
- */
-export function registerGraphCategoryStyle(
-  category: string,
-  style: GraphCategoryStyle
-): void {
-  GRAPH_CATEGORY_STYLE_REGISTRY[category] = style;
-}
-
-/**
- * Returns the style registered for `category`, or the default fallback style.
- */
-export function graphCategoryStyleOf(category?: string): GraphCategoryStyle {
-  if (category && GRAPH_CATEGORY_STYLE_REGISTRY[category]) {
-    return GRAPH_CATEGORY_STYLE_REGISTRY[category];
-  }
-  return GRAPH_DEFAULT_CATEGORY_STYLE;
-}
-
-/**
- * Resolves the effective color for a node (D7/G3-22, DECAF-50 §4.5).
- *
- * The **category base colour is authoritative**: every node of a registered
- * category renders that one base colour, so same-category nodes never diverge.
- * An explicit per-node `color` is an override applied at this single precedence
- * point — it only wins when the category has no registered base style.
- *
- * @param explicitColor - The node's explicit per-node colour override, when any.
- * @param category - The node's display category.
- * @param override - A user-applied per-node colour override; wins over everything.
- * @returns The resolved colour.
- */
-export function resolveEffectiveColor(
-  explicitColor?: string,
-  category?: string,
-  override?: string
-): string {
-  if (override) return override;
-  const base = category ? GRAPH_CATEGORY_STYLE_REGISTRY[category] : undefined;
-  if (base?.color) return base.color;
-  if (explicitColor) return explicitColor;
-  return GRAPH_DEFAULT_CATEGORY_STYLE.color;
-}
-
-/**
- * Resolves the effective icon for a node (D7/G3-22, DECAF-50 §4.5). The
- * **category base icon is authoritative**; an explicit per-node `icon` is an
- * override applied at this single precedence point.
- *
- * @param explicitIcon - The node's explicit per-node icon override, when any.
- * @param category - The node's display category.
- * @param override - A user-applied per-node icon override; wins over everything.
- * @returns The resolved icon name.
- */
-export function resolveEffectiveIcon(
-  explicitIcon?: string,
-  category?: string,
-  override?: string
-): string {
-  if (override) return override;
-  const base = category ? GRAPH_CATEGORY_STYLE_REGISTRY[category] : undefined;
-  if (base?.icon) return base.icon;
-  if (explicitIcon) return explicitIcon;
-  return GRAPH_DEFAULT_CATEGORY_STYLE.icon!;
 }
 
 // ---------------------------------------------------------------------------

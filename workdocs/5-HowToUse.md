@@ -93,6 +93,16 @@ The `exports` map in `package.json` is:
 }
 ```
 
+#### Import-time registration and `sideEffects`
+
+Importing `@decaf-ts/as-graph` performs its eager registration automatically; there is no separate setup step and no install/uninstall facade:
+
+- the package root imports `log/LogParameters`, registering the DECAF-48 run log attributes (`nodeId`, `workflowId`, `runId`, `user`) as `LogParameterDescriptor` entries in the shared logger registry (idempotent across re-imports and hot reloads);
+- `shared/graph` loads `category-styles`, which registers the built-in category styles at module load and imports `overrides/overrides`; that module attaches `RenderingEngine.prototype.renderAsNode` and `Metadata.nodes` / `Metadata.workflows`;
+- `mastra/MastraPersistence` runs `repairCoreFsCurrentFlavourSideEffect()` at import to recover the core `fs` current flavour when no adapter is registered.
+
+`package.json#sideEffects` lists the twelve executing ESM/CJS entries — root `index`, `log/LogParameters`, `shared/graph/category-styles`, `shared/graph/overrides/index`, `shared/graph/overrides/overrides`, and `mastra/MastraPersistence` — so bundlers such as esbuild retain them while unused exports still tree-shake. `@decaf-ts/as-graph` does not call `Metadata.registerLibrary`, so importing it adds no library version entry.
+
 #### Shared vs. engine boundary
 
 Import UI-known code from `@decaf-ts/as-graph/shared` and backend code from
