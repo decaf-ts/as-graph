@@ -24,6 +24,9 @@ export interface GraphLayoutRect {
   height: number;
 }
 
+/** One orthogonal route segment, from its first point to its second. */
+export type GraphLayoutSegment = [GraphLayoutPoint, GraphLayoutPoint];
+
 /** Collinear overlap between two orthogonal segments. */
 interface GraphSegmentOverlap {
   axis: "horizontal" | "vertical";
@@ -36,8 +39,8 @@ interface GraphSegmentOverlap {
  * sharing more than half a flow unit.
  */
 function segmentOverlap(
-  a: [GraphLayoutPoint, GraphLayoutPoint],
-  b: [GraphLayoutPoint, GraphLayoutPoint]
+  a: GraphLayoutSegment,
+  b: GraphLayoutSegment
 ): GraphSegmentOverlap | null {
   const aHorizontal = Math.abs(a[0].y - a[1].y) < 0.01;
   const bHorizontal = Math.abs(b[0].y - b[1].y) < 0.01;
@@ -59,8 +62,8 @@ function segmentOverlap(
 /** Segments of a route polyline. */
 function routeSegments(
   points: readonly GraphLayoutPoint[]
-): [GraphLayoutPoint, GraphLayoutPoint][] {
-  const segments: [GraphLayoutPoint, GraphLayoutPoint][] = [];
+): GraphLayoutSegment[] {
+  const segments: GraphLayoutSegment[] = [];
   for (let index = 0; index < points.length - 1; index += 1) {
     segments.push([points[index], points[index + 1]]);
   }
@@ -83,7 +86,7 @@ function routeOverlapCount(
 
 /** Whether an axis-aligned segment crosses the interior of a rectangle. */
 function segmentCrossesRect(
-  segment: [GraphLayoutPoint, GraphLayoutPoint],
+  segment: GraphLayoutSegment,
   rect: GraphLayoutRect
 ): boolean {
   const minX = Math.min(segment[0].x, segment[1].x);
