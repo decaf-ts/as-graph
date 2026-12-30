@@ -119,3 +119,50 @@ export function buildLayoutOptions(options?: GraphLayoutOptions): LayoutOptions 
   }
   return result;
 }
+
+/**
+ * Editor-canvas ELK options layered over the shared preset. Edge routes must
+ * clear the measured node boxes (port labels included) and never share a lane,
+ * so the canvas asks for:
+ * - `mergeEdges: false` so parallel edges are routed separately;
+ * - edge-edge / edge-node spacing large enough for the 2px wires plus the
+ *   label chips and port labels (minimum values; a heavier shared profile wins);
+ * - deterministic model order so equal layouts keep the same edge order.
+ */
+export const GRAPH_CANVAS_ELK_LAYOUT_OPTIONS: Readonly<Record<string, string>> = {
+  "elk.layered.mergeEdges": "false",
+  "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
+  "elk.spacing.edgeEdge": "24",
+  "elk.spacing.edgeNode": "24",
+  "elk.spacing.nodeNode": "40",
+  "elk.layered.spacing.edgeEdgeBetweenLayers": "24",
+  "elk.layered.spacing.edgeNodeBetweenLayers": "24",
+  "elk.layered.spacing.nodeNodeBetweenLayers": "64",
+};
+
+/**
+ * Merges the shared layout preset with the canvas minimums: fixed canvas flags
+ * override, spacing minimums keep the larger of the shared preset and the
+ * canvas floor.
+ *
+ * @param options - Layout mode and spacing profile; defaults to the shared preset defaults.
+ * @returns The ELK `layoutOptions` map with the canvas flags and spacing floors applied.
+ */
+export function buildGraphCanvasLayoutOptions(
+  options?: GraphLayoutOptions
+): Record<string, string> {
+  const shared = buildLayoutOptions(options) as Record<string, string>;
+  const result: Record<string, string> = { ...shared };
+  for (const [key, value] of Object.entries(GRAPH_CANVAS_ELK_LAYOUT_OPTIONS)) {
+    if (!key.includes("spacing")) {
+      result[key] = value;
+      continue;
+    }
+    const current = Number(shared[key]);
+    const floor = Number(value);
+    result[key] = String(
+      Number.isFinite(current) && current > floor ? current : floor
+    );
+  }
+  return result;
+}
